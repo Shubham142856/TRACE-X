@@ -1,1 +1,88 @@
-# TRACE-X
+# TRACE-X: a self-correcting engineering agent harness for PLE
+
+TRACE-X is an entry for the Kaggle hackathon
+[Google - Agent Harness on Physical-Engineering's Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam).
+It drives one model through long engineering tasks (calculation packages, design reviews, drawing revisions, IFC
+models, memos) and makes the work reliable through **evidence, independent verification, root-cause analysis and
+targeted recovery**.
+
+It is built on the PLE `plan-verify` starter (Apache-2.0, Google LLC), with MCP tool support ported from the PLE
+`custom-openai` sample.
+
+## How it works
+
+```
+task ──> Planner (read-only) ──> plan + JSON deliverable manifest + hard constraints
+              │
+              v
+         Worker (bash, read/write, task MCP tools, record_evidence)
+              │   writes a full first draft early, logs every key number in the evidence ledger
+              v
+     ┌──> Deterministic checker (no model calls): every deliverable exists, is non-empty,
+     │         opens as its format (PDF, Office zip, JSON, IFC, DXF...)
+     │        │
+     │        v
+     │   Fresh-context verifier: sees only task, plan, ledger, checker report, summary;
+     │         re-checks files and numbers; returns JSON issues, each with one root-cause label
+     │        │
+     │        v
+     │   Budget governor: enough time and tokens left? hard issues only when low
+     │        │
+     └── Targeted recovery: only failing items go back to the worker, grouped by root cause,
+              each with its recovery playbook (max 2 rounds)
+              │
+              v
+            done + TRACEX_REPORT log line (tokens, calls, stage times, verdicts, root-cause tags)
+```
+
+Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input`, `wrong_code_clause`,
+`unit_error`, `calculation_error`, `constraint_violation`, `unsupported_claim`, `incomplete`, `other`.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `serve.py` | Entry point that starts the WebSocket server |
+| `harness.py` | The harness: roles, tools, MCP, ledger, checker, verifier, recovery, governor |
+| `taskbridge.py` | PLE serve protocol (unchanged from the PLE samples) |
+| `submission.yaml` | Model (`google-cloud/gemini-4-hydrogen`), install and serve commands, settings |
+| `dev/run_dev.sh` | Runs the kit check, dev tasks, the ablation baseline and the artifact check |
+| `dev/aistudio_proxy.yaml` | Local-only LiteLLM proxy that serves `gemini-4-hydrogen` from a Google AI Studio key |
+| `tests/` | Offline tests of the checker, manifest, verdict parsing and recovery prompt |
+
+## Settings (`env:` in `submission.yaml`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REASONING_EFFORT` | `high` | Model reasoning level |
+| `MAX_FIX_ROUNDS` | `2` | Verify-and-fix rounds after the first draft |
+| `TOKEN_BUDGET` | `70000000` | No new verify or fix round past this many tokens (the hard cap is 100M) |
+| `TRACEX_VERIFY` | `1` | `0` turns off the checker, verifier and recovery (ablation baseline) |
+| `RATE_LIMIT_WAIT_SEC` / `RATE_LIMIT_PATIENCE_SEC` | `60` / `5400` | How long to wait out HTTP 429 per try / per task |
+
+## Running the dev set
+
+Needs Linux with Docker, about 16 GB RAM and 60 GB disk. Set your keys as environment variables yourself:
+`GEMINI_API_KEY` (Google AI Studio) and `HF_TOKEN` (Hugging Face read token, after accepting the
+[dataset's terms](https://huggingface.co/datasets/google/physical-engineerings-last-exam)).
+
+```bash
+dev/run_dev.sh check                          # kit check: build, model, smoke, MCP
+TASKS=engineers-estimate-check dev/run_dev.sh run   # one task first
+dev/run_dev.sh run                            # all 29 dev tasks, writes artifacts/
+TASKS=... dev/run_dev.sh baseline             # same tasks with TRACE-X layers off
+dev/run_dev.sh artifacts                      # kit artifacts
+```
+
+Dev runs use Gemini 4 Hydrogen through a personal Google AI Studio key and Gemini 4 Hydrogen as the local judge;
+organizers re-score `artifacts/` with the official judge.
+
+## Tests
+
+```bash
+uv run --with pytest --with openai==3.26.1 --with websockets==15.0.1 python -m pytest -q tests
+```
+
+## License
+
+Apache-2.0. See `LICENSE`.

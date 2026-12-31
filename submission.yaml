@@ -1,0 +1,12 @@
+# TRACE-X: self-correcting engineering agent harness for Physical-Engineering's Last Exam.
+# Built on the PLE plan-verify starter (Apache-2.0, Google LLC).
+name: trace-x
+model_api: google-cloud/gemini-4-hydrogen
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  REASONING_EFFORT: "high"
+  MAX_FIX_ROUNDS: "2"
+  TOKEN_BUDGET: "70000000"
