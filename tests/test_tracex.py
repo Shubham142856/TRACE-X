@@ -1,9 +1,16 @@
 """Offline tests for TRACE-X's token-free parts (no model, no evaluator)."""
 import asyncio
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
+
+import httpx2 as httpx  # the HTTP library of the pinned openai version
+import openai
+import pytest
+from openai.types.chat import ChatCompletion
 
 os.environ.setdefault("MODEL_NAME", "gemini-4-hydrogen")
 os.environ.setdefault("OPENAI_API_KEY", "offline-test")
@@ -85,3 +92,245 @@ def test_call_budget_caps_roles_and_reserve(monkeypatch):
   assert not run.capped("worker")
   run.tokens["calls"] = 9
   assert run.capped("verifier") and run.calls_left() == 1
+
+
+# ---------------------------------------------------------------- low-quota providers
+
+GROQ_TOO_LARGE = (
+    "GroqException - Request too large for model `openai/gpt-oss-120b` on tokens per minute (TPM): "
+    "Limit {limit}, Requested {requested}, please reduce your message size and try again."
+)
+GROQ_BAD_TOOL = (
+    "GroqException - Tool call validation failed: attempted to call tool 'JSON' which was not in "
+    "request.tools (code: tool_use_failed)"
+)
+
+
+def api_error(cls, status, text):
+  return cls(text, response=httpx.Response(status, request=httpx.Request("POST", "http://model")), body=None)
+
+
+def reply(content=None, tool=None):
+  calls = tool and [{"id": tool[0], "type": "function", "function": {"name": tool[1], "arguments": json.dumps(tool[2])}}]
+  return ChatCompletion.model_validate({
+      "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+      "choices": [{"index": 0, "finish_reason": "tool_calls" if calls else "stop",
+                   "message": {"role": "assistant", "content": content, "tool_calls": calls}}],
+      "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+  })
+
+
+class FakeSession:
+  """An in-memory task session: canned files and bash output, recorded log."""
+
+  workdir, instruction, mcp_servers, final_message = "/w", "Write /w/out/memo.md", [], ""
+
+  def __init__(self, files=None, output="ok"):
+    self.files, self.output, self.lines = files or {}, output, []
+
+  def time_left(self):
+    return None
+
+  async def log(self, text):
+    self.lines.append(text)
+
+  async def usage(self, *args):
+    pass
+
+  async def exec(self, command, timeout_sec=120):
+    return {"exit_code": 0, "output": self.output}
+
+  async def read_file(self, path):
+    return self.files[path]
+
+
+class FakeModel:
+  """Stands in for the OpenAI client: `answer(messages)` returns a reply or raises."""
+
+  def __init__(self, answer):
+    self.seen = []
+
+    async def create(**kwargs):
+      self.seen.append(json.loads(json.dumps(kwargs["messages"])))
+      return answer(kwargs["messages"])
+
+    self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
+
+
+def use_model(monkeypatch, answer):
+  model = FakeModel(answer)
+  monkeypatch.setattr(serve, "client", model)
+  monkeypatch.setattr(serve, "MIN_CALL_INTERVAL_SEC", 0)
+  slept = []
+
+  async def sleep(sec):
+    slept.append(sec)
+
+  monkeypatch.setattr(serve.asyncio, "sleep", sleep)
+  return model, slept
+
+
+def assert_valid_history(messages):
+  """Every tool result answers a call of the assistant turn before it, with JSON arguments."""
+  open_calls = set()
+  for m in messages:
+    if m["role"] == "tool":
+      assert m["tool_call_id"] in open_calls
+      open_calls.discard(m["tool_call_id"])
+    else:
+      assert not open_calls, "a tool call was left without its result"
+      for c in m.get("tool_calls") or []:
+        json.loads(c["function"]["arguments"])
+        open_calls.add(c["id"])
+
+
+def history(turns, result="r" * 1500, arguments=None):
+  messages = [{"role": "system", "content": "SYSTEM"}, {"role": "user", "content": "TASK"}]
+  for n in range(turns):
+    call = {"id": f"c{n}", "type": "function", "function": {"name": "bash", "arguments": json.dumps(arguments or {"command": f"step-{n}"})}}
+    messages += [{"role": "assistant", "tool_calls": [call]}, {"role": "tool", "tool_call_id": f"c{n}", "content": result}]
+  return messages
+
+
+def test_request_over_the_per_minute_limit_is_shortened_not_waited_out(monkeypatch):
+  limit = 6000  # characters here; the provider counts tokens
+
+  def answer(messages):
+    size = len(json.dumps(messages))
+    if size > limit:
+      raise api_error(openai.RateLimitError, 429, GROQ_TOO_LARGE.format(limit=limit, requested=size))
+    return reply("done")
+
+  _, slept = use_model(monkeypatch, answer)
+  run = serve.Run(FakeSession())
+  messages = history(3, result="r" * 7000)
+  assert asyncio.run(run.agent(messages, "worker", 0)) == "done"
+  assert slept == [] and run.rate_limited == 0
+  assert_valid_history(messages)
+
+
+def test_ordinary_rate_limit_is_still_waited_out(monkeypatch):
+  errors = [api_error(openai.RateLimitError, 429, "Rate limit reached: Limit 8000, Used 6106, Requested 2033. Try again in 1s")]
+
+  def answer(messages):
+    if errors:
+      raise errors.pop()
+    return reply("done")
+
+  _, slept = use_model(monkeypatch, answer)
+  run = serve.Run(FakeSession())
+  messages = history(1, result="r" * 7000)
+  assert asyncio.run(run.agent(messages, "worker", 0)) == "done"
+  assert slept == [serve.RATE_LIMIT_WAIT_SEC]
+  assert messages[3]["content"] == "r" * 7000
+
+
+def test_request_that_cannot_be_shortened_fails_at_once(monkeypatch):
+  def answer(messages):
+    raise api_error(openai.RateLimitError, 429, GROQ_TOO_LARGE.format(limit=10, requested=5000))
+
+  _, slept = use_model(monkeypatch, answer)
+  run = serve.Run(FakeSession())
+  with pytest.raises(openai.RateLimitError):
+    asyncio.run(run.agent(history(0), "worker", 0))
+  assert slept == []
+
+
+def test_shorten_keeps_the_newest_result_and_cuts_older_ones():
+  run = serve.Run(FakeSession())
+  messages = history(3, result="r" * 5000)
+  assert asyncio.run(run.shorten(messages, 0.6))
+  assert messages[-1]["content"] == "r" * 5000
+  assert len(messages[3]["content"]) < 2000
+
+
+def test_shorten_cuts_long_old_tool_arguments():
+  run = serve.Run(FakeSession())
+  messages = history(2, result="ok", arguments={"path": "/w/a.py", "content": "x" * 9000})
+  before = len(json.dumps(messages))
+  assert asyncio.run(run.shorten(messages, 0.6))
+  assert len(json.dumps(messages)) <= before * 0.6
+  assert_valid_history(messages)
+  assert json.loads(messages[-2]["tool_calls"][0]["function"]["arguments"])["content"] == "x" * 9000
+
+
+def test_shorten_drops_oldest_turns_when_nothing_is_long():
+  run = serve.Run(FakeSession())
+  messages = history(20)
+  before = len(json.dumps(messages))
+  assert asyncio.run(run.shorten(messages, 0.5))
+  assert len(json.dumps(messages)) <= before * 0.5
+  assert_valid_history(messages)
+  assert [m["content"] for m in messages[:2]] == ["SYSTEM", "TASK"]
+  assert messages[-2]["tool_calls"][0]["id"] == "c19"
+  assert "step-0" in json.dumps(messages[2])  # a note still says which steps were taken
+
+
+def test_shorten_repeatedly_always_shrinks_then_gives_up():
+  run = serve.Run(FakeSession())
+  messages, sizes = history(12, result="r" * 5000), []
+  while asyncio.run(run.shorten(messages, 0.7)):
+    sizes.append(len(json.dumps(messages)))
+    assert_valid_history(messages)
+    assert len(sizes) < 60
+  assert sizes == sorted(set(sizes), reverse=True)
+
+
+def test_read_file_refuses_binary_files():
+  files = {"/w/a.xlsx": b"PK\x03\x04\x14\x00\x00\x00" + bytes(range(256)) * 40, "/w/b.pdf": b"%PDF-1.7\n1 0 obj", "/w/c.csv": "load,°C\n1,2".encode()}
+  run = serve.Run(FakeSession(files))
+
+  def read(path):
+    return asyncio.run(run.run_tool({"name": "read_file", "arguments": json.dumps({"path": path})}, "planner"))
+
+  assert read("/w/a.xlsx").startswith("error:") and len(read("/w/a.xlsx")) < 400
+  assert read("/w/b.pdf").startswith("error:")
+  assert read("/w/c.csv") == "load,°C\n1,2"
+
+
+def test_call_to_a_tool_that_does_not_exist_is_retried_with_a_hint(monkeypatch):
+  errors = [api_error(openai.BadRequestError, 400, GROQ_BAD_TOOL)]
+
+  def answer(messages):
+    if errors:
+      raise errors.pop()
+    return reply('{"verdict": "PASS", "issues": []}')
+
+  model, _ = use_model(monkeypatch, answer)
+  run = serve.Run(FakeSession())
+  assert serve.parse_verdict(asyncio.run(run.agent(history(1), "verifier", 0))) == []
+  assert "plain text" in model.seen[1][-1]["content"]
+
+
+def test_other_bad_requests_still_fail(monkeypatch):
+  def answer(messages):
+    raise api_error(openai.BadRequestError, 400, "unknown parameter: foo")
+
+  use_model(monkeypatch, answer)
+  with pytest.raises(openai.BadRequestError):
+    asyncio.run(serve.Run(FakeSession()).agent(history(1), "worker", 0))
+
+
+def reports(session):
+  return [json.loads(l.removeprefix("TRACEX_REPORT ")) for l in session.lines if l.startswith("TRACEX_REPORT ")]
+
+
+def test_report_is_logged_when_the_task_fails(monkeypatch):
+  def answer(messages):
+    raise api_error(openai.AuthenticationError, 401, "bad key")
+
+  use_model(monkeypatch, answer)
+  session = FakeSession()
+  with pytest.raises(openai.AuthenticationError):
+    asyncio.run(serve.solve(session))
+  [report] = reports(session)
+  assert "AuthenticationError" in report["error"] and report["stages"][0][0] == "plan"
+
+
+def test_report_is_logged_once_without_error_when_the_task_succeeds(monkeypatch):
+  monkeypatch.setattr(serve, "VERIFY", False)
+  use_model(monkeypatch, lambda messages: reply("All done"))
+  session = FakeSession()
+  assert asyncio.run(serve.solve(session)) == "All done"
+  [report] = reports(session)
+  assert report["error"] is None and report["deliverables"] == ["/w/out/memo.md"]

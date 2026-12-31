@@ -69,7 +69,26 @@ CONTEXT_FULL = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
+# A single request over a tokens-per-minute limit is refused with HTTP 429 (Groq,
+# OpenAI). Waiting never helps: only a shorter request fits.
+TOO_LARGE = re.compile(r"request too large", re.I)
+TOO_LARGE_BY = re.compile(r"limit (\d+), requested (\d+)", re.I)
+# Some models call a tool that was not offered (gpt-oss answers "JSON" requests
+# with a call to a `JSON` tool), which Groq refuses with HTTP 400.
+BAD_TOOL_CALL = re.compile(r"tool_use_failed|tool call validation failed", re.I)
+BAD_TOOL_HINT = {
+    "role": "user",
+    "content": (
+        "Your last reply was rejected: it called a tool that is not offered, or"
+        " its arguments were not valid JSON. Call only the tools you were given."
+        " To give your answer, reply in plain text without calling a tool."
+    ),
+}
 CUT_KEEP = 1000
+CUT_NOTE = "\n[... cut to save context; run the tool again if needed]"
+KEEP_TURNS = 4  # the newest tool turns, dropped only as a last resort
+DROPPED = "[Earlier steps were removed to save context; files you wrote are still there. Among them:]"
+DROPPED_LINES = 12
 MAX_NUDGES = 3
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
@@ -271,6 +290,21 @@ def clip(text, limit=RESULT_CHARS):
   )
 
 
+def cut_arguments(text):
+  """Shortens the long values of a tool call's JSON arguments; stays valid JSON."""
+  if len(text) <= 2 * CUT_KEEP:
+    return text
+  out = {}
+  for k, v in json.loads(text).items():
+    flat = v if isinstance(v, str) else json.dumps(v)
+    out[k] = flat[:CUT_KEEP] + "\n[... cut to save context]" if len(flat) > 2 * CUT_KEEP else v
+  return json.dumps(out)
+
+
+def is_binary(data):
+  return b"\0" in data or data.startswith(b"%PDF-")
+
+
 def unique_name(name, taken):
   """Truncates `name` to 64 chars and appends `_2`, `_3`... if taken."""
   candidate, n = name[:64], 1
@@ -340,6 +374,7 @@ class Run:
     self.mcp_tools = []  # function definitions offered to the model
     self.mcp_prompt = ""
     self.ledger = []
+    self.deliverables = []  # paths from the plan's manifest
     self.tokens = {"input": 0, "output": 0, "cached": 0, "calls": 0}
     self.started = time.monotonic()
     self.stages = []  # (stage, seconds)
@@ -445,7 +480,13 @@ class Run:
         result = await session.exec(args["command"])
         return clip(f"exit code {result['exit_code']}\n{result['output']}")
       if name == "read_file":
-        return clip((await session.read_file(args["path"])).decode("utf-8", "replace"))
+        data = await session.read_file(args["path"])
+        if is_binary(data):
+          return (
+              f"error: {args['path']} is a binary file ({len(data)} bytes), not text. Use bash instead,"
+              " e.g. python3 with openpyxl, python-docx or pypdf, or pdftotext, and print only what you need."
+          )
+        return clip(data.decode("utf-8", "replace"))
       if name == "write_file" and role == "worker":
         n = await session.write_file(args["path"], args["content"])
         return f"wrote {n} bytes to {args['path']}"
@@ -482,6 +523,18 @@ class Run:
     status = getattr(exc, "status_code", None)
     if status == 413 or (status == 400 and CONTEXT_FULL.search(str(exc))):
       return await self.shorten(messages)
+    if status == 429 and TOO_LARGE.search(str(exc)):
+      by = TOO_LARGE_BY.search(str(exc))
+      return await self.shorten(messages, 0.9 * min(1, int(by[1]) / int(by[2])) if by else 0.6)
+    if status == 400 and BAD_TOOL_CALL.search(str(exc)):
+      wait = next(waits, None)
+      if wait is None:
+        return False
+      if messages[-1:] != [BAD_TOOL_HINT]:
+        messages.append(dict(BAD_TOOL_HINT))
+      await self.session.log(f"invalid tool call refused ({str(exc)[:200]}); again in {wait:.0f} s")
+      await asyncio.sleep(wait)
+      return True
     if status == 429 and self.rate_limited < RATE_LIMIT_PATIENCE_SEC:
       # Free and low-tier keys hit rate limits often: wait them out (up to
       # RATE_LIMIT_PATIENCE_SEC in total per task) instead of failing the step.
@@ -505,15 +558,65 @@ class Run:
     await asyncio.sleep(wait)
     return True
 
-  async def shorten(self, messages):
-    long = [n for n, m in enumerate(messages) if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP]
-    if not long:
-      return False
-    cut = long[: max(1, len(long) // 2)]
-    for n in cut:
-      messages[n]["content"] = messages[n]["content"][:CUT_KEEP] + "\n[... cut to save context; run the tool again if needed]"
-    await self.session.log(f"context full: cut {len(cut)} old tool results")
-    return True
+  async def shorten(self, messages, keep=0.6):
+    """Cuts the history to about `keep` of its size, oldest and bulkiest parts first.
+
+    In order, until it fits: shorten long results and arguments of older turns;
+    drop the oldest turns, listing them in a note; halve the newest results;
+    drop all but the newest turn. The system prompt, the task and every plain
+    message stay.
+
+    Args:
+      messages: The conversation, changed in place.
+      keep: Target size as a share of the current size.
+
+    Returns:
+      Whether the history got shorter.
+    """
+    before = len(json.dumps(messages))
+
+    def fits():
+      return len(json.dumps(messages)) <= before * keep
+
+    def turns():
+      return [n for n, m in enumerate(messages) if m.get("tool_calls")]
+
+    def cut(m, limit=None):
+      if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP:
+        m["content"] = clip(m["content"], max(CUT_KEEP, len(m["content"]) // 2)) if limit else m["content"][:CUT_KEEP] + CUT_NOTE
+      for c in m.get("tool_calls") or []:
+        c["function"]["arguments"] = cut_arguments(c["function"]["arguments"])
+
+    newest = turns()[-1] if turns() else len(messages)
+    for m in messages[:newest]:
+      if fits():
+        break
+      cut(m)
+    self.drop_turns(messages, turns, fits, KEEP_TURNS)
+    if not fits() and turns():
+      for m in messages[turns()[-1]:]:
+        cut(m, limit=True)
+    self.drop_turns(messages, turns, fits, 1)
+
+    after = len(json.dumps(messages))
+    await self.session.log(f"request too large: history cut from {before} to {after} characters")
+    return after < before
+
+  def drop_turns(self, messages, turns, fits, spare):
+    """Drops the oldest tool turns until `fits()`, sparing the newest `spare`."""
+    while not fits() and len(turns()) > spare:
+      first = turns()[0]
+      end = first + 1
+      while end < len(messages) and messages[end]["role"] == "tool":
+        end += 1
+      lines = [f"- {c['function']['name']} {c['function']['arguments'][:120]}" for c in messages[first]["tool_calls"]]
+      del messages[first:end]
+      note = next((m for m in messages if m["role"] == "user" and m["content"].startswith(DROPPED)), None)
+      if note is None:
+        note = {"role": "user", "content": DROPPED}
+        messages.insert(first, note)
+      old = note["content"].split("\n")[1:]
+      note["content"] = "\n".join([DROPPED] + (old + lines)[-DROPPED_LINES:])
 
   async def agent(self, messages, role, until, final=False):
     """Runs the tool-calling loop until the model answers (plan-verify loop)."""
@@ -774,8 +877,35 @@ def ledger_text(ledger, limit=30_000):
 
 
 async def solve(session):
-  """Runs TRACE-X on one task and returns the final summary."""
+  """Runs TRACE-X on one task, logs its report and returns the final summary."""
   run = Run(session)
+  error = None
+  try:
+    return await carry_out(session, run)
+  except BaseException as exc:
+    error = f"{type(exc).__name__}: {exc}"[:1000]
+    raise
+  finally:
+    report = {
+        "model": MODEL,
+        "effort": EFFORT,
+        "verify": VERIFY,
+        "error": error,
+        "tokens": run.tokens,
+        "seconds": round(time.monotonic() - run.started, 1),
+        "stages": run.stages,
+        "deliverables": run.deliverables,
+        "ledger_entries": len(run.ledger),
+        "mcp_tools": len(run.mcp),
+        "rate_limited_sec": round(run.rate_limited),
+        "role_calls": run.role_calls,
+        **run.report,
+    }
+    await session.log("TRACEX_REPORT " + json.dumps(report)[:19000])
+
+
+async def carry_out(session, run):
+  """Plans, works, checks and fixes one task; returns the final summary."""
   total = session.time_left()
 
   def until(share):
@@ -797,6 +927,7 @@ async def solve(session):
 
   plan = await stage("plan", run.agent(run.conversation(PLANNER, task), "planner", until(1 - PLAN_SHARE)))
   deliverables, constraints = parse_manifest(plan, task)
+  run.deliverables = [d["path"] for d in deliverables]
   await session.log(f"plan: {plan[:1000]}")
   await session.log(f"manifest: {json.dumps(deliverables)[:2000]}")
 
@@ -850,20 +981,5 @@ async def solve(session):
       if not can_verify:
         break
 
-  report = {
-      "model": MODEL,
-      "effort": EFFORT,
-      "verify": VERIFY,
-      "tokens": run.tokens,
-      "seconds": round(time.monotonic() - run.started, 1),
-      "stages": run.stages,
-      "deliverables": [d["path"] for d in deliverables],
-      "ledger_entries": len(run.ledger),
-      "mcp_tools": len(run.mcp),
-      "rate_limited_sec": round(run.rate_limited),
-      "role_calls": run.role_calls,
-      **run.report,
-  }
-  await session.log("TRACEX_REPORT " + json.dumps(report)[:19000])
   return summary or session.final_message
 
