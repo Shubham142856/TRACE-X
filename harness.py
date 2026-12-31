@@ -62,7 +62,7 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
-RESULT_CHARS = 20_000
+RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "20000"))
 RETRY_WAITS = (5, 15, 30, 60, 120)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
@@ -84,6 +84,16 @@ TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "70000000"))
 # Setting TRACEX_VERIFY=0 turns off the checker, verifier and recovery (the
 # worker's first draft is the answer), which gives the ablation baseline.
 VERIFY = os.environ.get("TRACEX_VERIFY", "1") != "0"
+# Lean mode for low-quota keys (all 0 = unlimited): a hard cap on model calls
+# per task, per-role caps, a pause between calls, and a cap on the size of the
+# verifier's briefing. The worker leaves room under MAX_CALLS for checking and
+# one fix round.
+MAX_CALLS = int(os.environ.get("MAX_CALLS", "0"))
+PLAN_MAX_CALLS = int(os.environ.get("PLAN_MAX_CALLS", "0"))
+VERIFY_MAX_CALLS = int(os.environ.get("VERIFY_MAX_CALLS", "0"))
+FIX_MAX_CALLS = int(os.environ.get("FIX_MAX_CALLS", "0"))
+MIN_CALL_INTERVAL_SEC = float(os.environ.get("MIN_CALL_INTERVAL_SEC", "0"))
+REVIEW_CHARS = int(os.environ.get("REVIEW_CHARS", "0"))
 # HTTP 429 handling: wait this long between tries, up to this much per task.
 RATE_LIMIT_WAIT_SEC = float(os.environ.get("RATE_LIMIT_WAIT_SEC", "60"))
 RATE_LIMIT_PATIENCE_SEC = float(os.environ.get("RATE_LIMIT_PATIENCE_SEC", "5400"))
@@ -335,6 +345,19 @@ class Run:
     self.stages = []  # (stage, seconds)
     self.report = {"checker": [], "verifier": [], "fix_rounds": 0}
     self.rate_limited = 0.0  # seconds spent waiting out HTTP 429
+    self.role_calls = {}  # model calls per role
+    self.reserve = 0  # calls the current step must leave for later steps
+    self.last_call = 0.0
+
+  def capped(self, role):
+    """Whether `role` must wrap up now to stay inside the call budget."""
+    cap = {"planner": PLAN_MAX_CALLS, "verifier": VERIFY_MAX_CALLS, "fixer": FIX_MAX_CALLS}.get(role, 0)
+    if cap and self.role_calls.get(role, 0) >= cap - 1:
+      return True
+    return bool(MAX_CALLS) and self.tokens["calls"] >= MAX_CALLS - 1 - self.reserve
+
+  def calls_left(self):
+    return None if not MAX_CALLS else MAX_CALLS - self.tokens["calls"]
 
   def used(self):
     return self.tokens["input"] + self.tokens["output"]
@@ -457,7 +480,7 @@ class Run:
 
   async def recover(self, messages, exc, waits, until):
     status = getattr(exc, "status_code", None)
-    if status == 400 and CONTEXT_FULL.search(str(exc)):
+    if status == 413 or (status == 400 and CONTEXT_FULL.search(str(exc))):
       return await self.shorten(messages)
     if status == 429 and self.rate_limited < RATE_LIMIT_PATIENCE_SEC:
       # Free and low-tier keys hit rate limits often: wait them out (up to
@@ -494,11 +517,15 @@ class Run:
 
   async def agent(self, messages, role, until, final=False):
     """Runs the tool-calling loop until the model answers (plan-verify loop)."""
-    session, tools = self.session, self.tools(role)
+    session, tools = self.session, self.tools("worker" if role == "fixer" else role)
     nudges, head, waits = 0, "", iter(RETRY_WAITS)
     while True:
+      if MIN_CALL_INTERVAL_SEC:
+        pause = self.last_call + MIN_CALL_INTERVAL_SEC - time.monotonic()
+        if pause > 0:
+          await asyncio.sleep(pause)
       left = session.time_left()
-      wrap_up = left is not None and left < until
+      wrap_up = (left is not None and left < until) or self.capped(role)
       if wrap_up and messages[-1:] != [WRAP_UP]:
         messages.append(dict(WRAP_UP))
       if left is None:
@@ -528,8 +555,12 @@ class Run:
           continue
         raise
       waits = iter(RETRY_WAITS)
+      self.last_call = time.monotonic()
+      self.role_calls[role] = self.role_calls.get(role, 0) + 1
       if reply.usage:
         await self.record_usage(reply.usage)
+      else:
+        self.tokens["calls"] += 1
       message, cut = reply.choices[0].message, reply.choices[0].finish_reason == "length"
       text = head + (message.content or "")
       if final and text:
@@ -551,7 +582,7 @@ class Run:
       messages.append(turn)
       for call in turn["tool_calls"]:
         await session.log(f"{role} {call['function']['name']} {call['function']['arguments'][:200]}")
-        content = await self.run_tool(call["function"], role)
+        content = await self.run_tool(call["function"], "worker" if role == "fixer" else role)
         messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
       if left is not None:
         messages[-1]["content"] += f"\n[{int((session.time_left() - until) // 60)} minutes left for this step]"
@@ -770,7 +801,10 @@ async def solve(session):
   await session.log(f"manifest: {json.dumps(deliverables)[:2000]}")
 
   work = run.conversation(WORKER, f"{task}\n\n## Plan\n{plan}")
+  if VERIFY and MAX_CALLS:
+    run.reserve = (VERIFY_MAX_CALLS or 6) + (FIX_MAX_CALLS or 8)
   summary = await stage("work", run.agent(work, "worker", until(CHECK_SHARE), final=True))
+  run.reserve = 0
 
   verdict_issues = []
   if VERIFY:
@@ -778,7 +812,8 @@ async def solve(session):
       checker = await stage(f"check{round_no}", deterministic_check(session, deliverables))
       run.report["checker"].append([f"{i['deliverable']}: {i['problem']}" for i in checker])
       issues = list(checker)
-      can_verify = time_for(until(CHECK_SHARE / 2)) and not run.over_budget()
+      left_calls = run.calls_left()
+      can_verify = time_for(until(CHECK_SHARE / 2)) and not run.over_budget() and (left_calls is None or left_calls >= 4)
       if can_verify:
         review = (
             f"## Task\n{task}\n\n## Plan\n{plan}\n\n## Evidence ledger\n{ledger_text(run.ledger)}"
@@ -786,6 +821,8 @@ async def solve(session):
             + ("\n".join(f"- {i['deliverable']}: {i['problem']}" for i in checker) or "- every listed deliverable exists and opens")
             + f"\n\n## The engineer's summary\n{summary}"
         )
+        if REVIEW_CHARS:
+          review = clip(review, REVIEW_CHARS)
         reply = await stage(
             f"verify{round_no}",
             run.agent(
@@ -804,11 +841,12 @@ async def solve(session):
       # Governor: low on time or tokens, fix only hard issues; out of either, stop.
       low = run.used() > TOKEN_BUDGET * 0.8 or not time_for(until(CHECK_SHARE / 4))
       todo = [i for i in issues if i["severity"] == "hard" or not low]
-      if not todo or round_no == MAX_FIX_ROUNDS or run.over_budget() or not time_for(WRAP_UP_SEC):
+      left_calls = run.calls_left()
+      if not todo or round_no == MAX_FIX_ROUNDS or run.over_budget() or not time_for(WRAP_UP_SEC) or (left_calls is not None and left_calls < 3):
         break
       work.append({"role": "user", "content": recovery_prompt(todo)})
       run.report["fix_rounds"] += 1
-      summary = await stage(f"fix{round_no + 1}", run.agent(work, "worker", WRAP_UP_SEC, final=True)) or summary
+      summary = await stage(f"fix{round_no + 1}", run.agent(work, "fixer", WRAP_UP_SEC, final=True)) or summary
       if not can_verify:
         break
 
@@ -823,6 +861,7 @@ async def solve(session):
       "ledger_entries": len(run.ledger),
       "mcp_tools": len(run.mcp),
       "rate_limited_sec": round(run.rate_limited),
+      "role_calls": run.role_calls,
       **run.report,
   }
   await session.log("TRACEX_REPORT " + json.dumps(report)[:19000])

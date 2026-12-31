@@ -68,3 +68,20 @@ def test_recovery_prompt_groups_by_root_cause():
   ])
   assert text.index("missing deliverable") < text.index("unit error")
   assert "Fix only these items" in text
+
+
+def test_call_budget_caps_roles_and_reserve(monkeypatch):
+  monkeypatch.setattr(serve, "MAX_CALLS", 10)
+  monkeypatch.setattr(serve, "PLAN_MAX_CALLS", 3)
+  run = serve.Run.__new__(serve.Run)
+  run.tokens, run.role_calls, run.reserve = {"calls": 0}, {}, 0
+  run.role_calls["planner"] = 2
+  assert run.capped("planner")  # the next planner call is its wrap-up
+  run.role_calls["planner"] = 1
+  assert not run.capped("planner")
+  run.tokens["calls"], run.reserve = 5, 4
+  assert run.capped("worker")  # leaves 4 calls for checking and fixing
+  run.reserve = 0
+  assert not run.capped("worker")
+  run.tokens["calls"] = 9
+  assert run.capped("verifier") and run.calls_left() == 1

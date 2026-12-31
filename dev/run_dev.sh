@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
 # Runs TRACE-X on the PLE dev set on a Linux machine with Docker (about 16 GB RAM, 60 GB disk).
 #
-# You set two keys yourself as environment variables (never commit them):
-#   GEMINI_API_KEY  a Google AI Studio key (the free tier works, with its rate limits)
-#   HF_TOKEN        a Hugging Face read token, after accepting the dataset's terms on its page
+# You set your keys yourself as environment variables (never commit them), one per provider:
+#   GROQ_API_KEY    Groq key: serves gpt-oss-120b, the entry's dev model (free tier: about 100 calls a day)
+#   GEMINI_API_KEY  Google AI Studio key: Gemini 4 Hydrogen, the judge and the second model for comparison
+#   HF_TOKEN        Hugging Face read token, after accepting the dataset's terms on its page
 #
-#   dev/run_dev.sh check                  # build + smoke + MCP check (kit check)
-#   TASKS=a,b dev/run_dev.sh run          # run some dev tasks (default: all 29) and export artifacts/
-#   TASKS=a,b dev/run_dev.sh baseline     # same tasks with TRACE-X's check/verify/fix turned off (ablation)
-#   dev/run_dev.sh artifacts              # validate artifacts/ (kit artifacts)
+#   dev/run_dev.sh check                       # build + model + smoke + MCP check (kit check)
+#   TASKS=a,b dev/run_dev.sh run               # run dev tasks on gpt-oss-120b and export artifacts/
+#   TASKS=a dev/run_dev.sh gemini              # same harness on Gemini 4 Hydrogen (comparison, not exported)
+#   TASKS=a,b dev/run_dev.sh baseline          # gpt-oss-120b with TRACE-X's check/verify/fix off (ablation)
+#   dev/run_dev.sh artifacts                   # validate artifacts/ (kit artifacts)
 set -euo pipefail
 MODE=${1:-check}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WORK:-$HOME/ple-work}
 PLE_COMMIT=${PLE_COMMIT:-40357c967e22240509792623c54ffd4a61e044d3}
-: "${GEMINI_API_KEY:?set GEMINI_API_KEY (Google AI Studio key) in your environment}"
+: "${GROQ_API_KEY:?set GROQ_API_KEY (Groq key) in your environment}"
 mkdir -p "$WORK"
 
 command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; }
@@ -37,7 +39,7 @@ umask 077
 {
   echo "MODEL_PROXY_URL=http://localhost:4000"
   echo "MODEL_PROXY_KEY=$MODEL_PROXY_KEY"
-  echo "JUDGE_MODEL=gemini-4-hydrogen"
+  echo "JUDGE_MODEL=${JUDGE_MODEL:-gemini-4-hydrogen}"
   [ -n "${HF_TOKEN:-}" ] && echo "HF_TOKEN=$HF_TOKEN"
 } > "$ENV_FILE"
 
@@ -46,14 +48,20 @@ TASK_ARGS=()
 [ -n "${TASKS:-}" ] && TASK_ARGS=(--tasks "$TASKS")
 case "$MODE" in
   check) uv run python -m kit check "$ROOT" --env-file "$ENV_FILE" ;;
-  run) uv run python eval/run.py "$ROOT" --env-file "$ENV_FILE" --trials "${TRIALS:-1}" "${TASK_ARGS[@]}" ;;
-  baseline)
-    BASE="$WORK/trace-x-baseline"
-    rm -rf -- "$WORK/trace-x-baseline"
-    git clone -q "$ROOT" "$BASE"
-    sed -i 's/^name: trace-x$/name: trace-x-baseline/; s/^env:$/env:\n  TRACEX_VERIFY: "0"/' "$BASE/submission.yaml"
-    git -C "$BASE" commit -qam "baseline: TRACE-X layers off"
-    uv run python eval/run.py "$BASE" --env-file "$ENV_FILE" --trials "${TRIALS:-1}" --no-export --out "$ROOT/runs/baseline-$(date +%Y%m%d-%H%M)" "${TASK_ARGS[@]}" ;;
+  run) uv run python eval/run.py "$ROOT" --env-file "$ENV_FILE" --trials 1 "${TASK_ARGS[@]}" ;;
+  baseline|gemini)
+    VAR="$WORK/trace-x-$MODE"
+    rm -rf -- "$WORK/trace-x-baseline" "$WORK/trace-x-gemini"
+    git clone -q "$ROOT" "$VAR"
+    if [ "$MODE" = baseline ]; then
+      sed -i 's/^name: trace-x$/name: trace-x-baseline/; s/^env:$/env:\n  TRACEX_VERIFY: "0"/' "$VAR/submission.yaml"
+    else
+      # Gemini 4 Hydrogen's free tier allows about 20 calls a day, so this variant runs a tighter budget.
+      sed -i 's#^name: trace-x$#name: trace-x-gemini#; s#^model_api: .*#model_api: google-cloud/gemini-4-hydrogen#; s/MAX_CALLS: "70"/MAX_CALLS: "14"/; s/PLAN_MAX_CALLS: "6"/PLAN_MAX_CALLS: "2"/; s/VERIFY_MAX_CALLS: "5"/VERIFY_MAX_CALLS: "2"/; s/FIX_MAX_CALLS: "8"/FIX_MAX_CALLS: "2"/; s/MIN_CALL_INTERVAL_SEC: "7"/MIN_CALL_INTERVAL_SEC: "13"/; s/RESULT_CHARS: "8000"/RESULT_CHARS: "20000"/; s/REVIEW_CHARS: "24000"/REVIEW_CHARS: "60000"/' "$VAR/submission.yaml"
+    fi
+    git -C "$VAR" -c user.name=trace-x -c user.email=trace-x@localhost commit -qam "$MODE variant"
+    mkdir -p "$ROOT/runs"
+    uv run python eval/run.py "$VAR" --env-file "$ENV_FILE" --trials 1 --no-export --out "$ROOT/runs/$MODE-$(date +%Y%m%d-%H%M)" "${TASK_ARGS[@]}" ;;
   artifacts) uv run python -m kit artifacts "$ROOT" ;;
   *) echo "unknown mode $MODE" >&2; exit 2 ;;
 esac

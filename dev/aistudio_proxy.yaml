@@ -1,12 +1,17 @@
-# Local dev runs only: serves the competition's model name `gemini-4-hydrogen` from your own
-# Google AI Studio key (GEMINI_API_KEY), so submission.yaml can keep google-cloud/gemini-4-hydrogen.
-# The `-judge` name is what eval/run.py asks the proxy for when the judge is Hydrogen too.
+# Local dev runs only. Serves the competition's model names from your own keys, so submission.yaml keeps a
+# google-cloud/<id> model:
+#   gpt-oss-120b       -> Groq (GROQ_API_KEY)
+#   gemini-4-hydrogen  -> Google AI Studio (GEMINI_API_KEY)
+# `<name>-judge` is what eval/run.py asks the proxy for when that model is the judge.
+# One key per provider; retries are left to the harness, which paces itself to the free-tier limits.
 model_list:
-  - {model_name: gemini-4-hydrogen, litellm_params: {model: gemini/gemini-4-hydrogen, api_key: os.environ/GEMINI_API_KEY}, model_info: {supports_xhigh_reasoning_effort: true}}
-  - {model_name: gemini-4-hydrogen-judge, litellm_params: {model: gemini/gemini-4-hydrogen, api_key: os.environ/GEMINI_API_KEY}}
+  - {model_name: gpt-oss-120b, litellm_params: {model: groq/openai/gpt-oss-120b, api_key: os.environ/GROQ_API_KEY, num_retries: 0}}
+  - {model_name: gpt-oss-120b-judge, litellm_params: {model: groq/openai/gpt-oss-120b, api_key: os.environ/GROQ_API_KEY, num_retries: 0}}
+  - {model_name: gemini-4-hydrogen, litellm_params: {model: gemini/gemini-4-hydrogen, api_key: os.environ/GEMINI_API_KEY, num_retries: 0}, model_info: {supports_xhigh_reasoning_effort: true}}
+  - {model_name: gemini-4-hydrogen-judge, litellm_params: {model: gemini/gemini-4-hydrogen, api_key: os.environ/GEMINI_API_KEY, num_retries: 0}}
 litellm_settings:
   drop_params: true
-  num_retries: 3
+  num_retries: 0
   request_timeout: 1800
 general_settings:
   master_key: os.environ/MODEL_PROXY_KEY

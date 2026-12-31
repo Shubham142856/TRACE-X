@@ -45,9 +45,9 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 | `serve.py` | Entry point that starts the WebSocket server |
 | `harness.py` | The harness: roles, tools, MCP, ledger, checker, verifier, recovery, governor |
 | `taskbridge.py` | PLE serve protocol (unchanged from the PLE samples) |
-| `submission.yaml` | Model (`google-cloud/gemini-4-hydrogen`), install and serve commands, settings |
+| `submission.yaml` | Model (`google-cloud/gpt-oss-120b`), install and serve commands, lean-mode settings for free-tier dev runs |
 | `dev/run_dev.sh` | Runs the kit check, dev tasks, the ablation baseline and the artifact check |
-| `dev/aistudio_proxy.yaml` | Local-only LiteLLM proxy that serves `gemini-4-hydrogen` from a Google AI Studio key |
+| `dev/aistudio_proxy.yaml` | Local-only LiteLLM proxy: `gpt-oss-120b` from a Groq key, `gemini-4-hydrogen` from a Google AI Studio key |
 | `tests/` | Offline tests of the checker, manifest, verdict parsing and recovery prompt |
 
 ## Settings (`env:` in `submission.yaml`)
@@ -59,23 +59,27 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 | `TOKEN_BUDGET` | `70000000` | No new verify or fix round past this many tokens (the hard cap is 100M) |
 | `TRACEX_VERIFY` | `1` | `0` turns off the checker, verifier and recovery (ablation baseline) |
 | `RATE_LIMIT_WAIT_SEC` / `RATE_LIMIT_PATIENCE_SEC` | `60` / `5400` | How long to wait out HTTP 429 per try / per task |
+| `MAX_CALLS`, `PLAN_MAX_CALLS`, `VERIFY_MAX_CALLS`, `FIX_MAX_CALLS` | `0` (no cap) | Lean mode: model calls per task and per role; the worker leaves room for checking and one fix |
+| `MIN_CALL_INTERVAL_SEC`, `RESULT_CHARS`, `REVIEW_CHARS` | `0`, `20000`, `0` | Lean mode: pause between calls, tool-output size, verifier briefing size |
 
 ## Running the dev set
 
-Needs Linux with Docker, about 16 GB RAM and 60 GB disk. Set your keys as environment variables yourself:
-`GEMINI_API_KEY` (Google AI Studio) and `HF_TOKEN` (Hugging Face read token, after accepting the
+Needs Linux with Docker, about 16 GB RAM and 60 GB disk. Set your keys as environment variables yourself, one per
+provider: `GROQ_API_KEY` (Groq, gpt-oss-120b), `GEMINI_API_KEY` (Google AI Studio, Gemini 4 Hydrogen as judge and
+comparison model) and `HF_TOKEN` (Hugging Face read token, after accepting the
 [dataset's terms](https://huggingface.co/datasets/google/physical-engineerings-last-exam)).
 
 ```bash
 dev/run_dev.sh check                          # kit check: build, model, smoke, MCP
-TASKS=engineers-estimate-check dev/run_dev.sh run   # one task first
-dev/run_dev.sh run                            # all 29 dev tasks, writes artifacts/
-TASKS=... dev/run_dev.sh baseline             # same tasks with TRACE-X layers off
+TASKS=wind-diaphragm-shear dev/run_dev.sh run      # one task on gpt-oss-120b, writes artifacts/
+TASKS=wind-diaphragm-shear dev/run_dev.sh gemini   # same task on Gemini 4 Hydrogen (comparison)
+TASKS=... dev/run_dev.sh baseline                  # same tasks with TRACE-X layers off
 dev/run_dev.sh artifacts                      # kit artifacts
 ```
 
-Dev runs use Gemini 4 Hydrogen through a personal Google AI Studio key and Gemini 4 Hydrogen as the local judge;
-organizers re-score `artifacts/` with the official judge.
+Dev runs use gpt-oss-120b on Groq's free tier (about 100 calls a day, so about one task a day) and Gemini 4
+Hydrogen on Google AI Studio's free tier as the local judge and second model. One key per provider. Organizers
+re-score `artifacts/` with the official judge.
 
 ## Tests
 
