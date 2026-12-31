@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -334,3 +335,67 @@ def test_report_is_logged_once_without_error_when_the_task_succeeds(monkeypatch)
   assert asyncio.run(serve.solve(session)) == "All done"
   [report] = reports(session)
   assert report["error"] is None and report["deliverables"] == ["/w/out/memo.md"]
+
+
+BIG_PLAN = "| row | " + "- check every zone \u2022 " * 900 + '\n```json\n{"deliverables": [{"path": "/w/out/a.xlsx", "format": "xlsx"}]}\n```'
+
+
+def role_of(messages):
+  return next(r for r, p in (("planner", "You plan"), ("worker", "You are an expert"), ("verifier", "You independently")) if messages[0]["content"].startswith(p))
+
+
+def test_long_plan_is_capped_for_the_worker_but_keeps_task_and_manifest(monkeypatch):
+  monkeypatch.setattr(serve, "PLAN_CHARS", 5000)
+  monkeypatch.setattr(serve, "VERIFY", False)
+  model, _ = use_model(monkeypatch, lambda m: reply(BIG_PLAN if role_of(m) == "planner" else "All done"))
+  session = FakeSession()
+  asyncio.run(serve.solve(session))
+  planner, worker = model.seen
+  assert "5000 characters" in planner[0]["content"]
+  assert len(worker[1]["content"]) < 5200 + len(session.instruction)
+  assert worker[1]["content"].startswith(session.instruction) and "/w/out/a.xlsx" in worker[1]["content"]
+  assert reports(session)[0]["deliverables"] == ["/w/out/a.xlsx"]
+
+
+def test_plan_is_untouched_without_a_cap(monkeypatch):
+  monkeypatch.setattr(serve, "PLAN_CHARS", 0)
+  monkeypatch.setattr(serve, "VERIFY", False)
+  model, _ = use_model(monkeypatch, lambda m: reply(BIG_PLAN if role_of(m) == "planner" else "All done"))
+  asyncio.run(serve.solve(FakeSession()))
+  assert BIG_PLAN in model.seen[1][1]["content"] and "characters" not in model.seen[0][0]["content"]
+
+
+def submission_env():
+  text = open(os.path.join(os.path.dirname(serve.__file__), "submission.yaml")).read()
+  return {k: int(v) for k, v in re.findall(r'^  ([A-Z_]+): "(\d+)"', text, re.M)}
+
+
+def test_submission_settings_fit_a_whole_task_under_8000_tokens_per_minute(monkeypatch):
+  """Plan, work, verify and fix with the shipped caps, long plans and long tool output."""
+  env = submission_env()
+  for name in ("PLAN_CHARS", "REVIEW_CHARS", "MAX_CALLS", "PLAN_MAX_CALLS", "VERIFY_MAX_CALLS", "FIX_MAX_CALLS", "MAX_FIX_ROUNDS"):
+    monkeypatch.setattr(serve, name, env[name])
+  monkeypatch.setattr(serve.clip, "__defaults__", (env["RESULT_CHARS"],))
+  room = (8000 - 1800) * 3.6  # characters left beside the output reserve and tool schemas
+  count, verdicts = {}, ['{"verdict": "FAIL", "issues": [{"deliverable": "", "problem": "p", "root_cause": "unit_error", "severity": "hard"}]}', '{"verdict": "PASS", "issues": []}']
+
+  def answer(messages):
+    size = len(json.dumps(messages, ensure_ascii=False))
+    if size > room:
+      raise api_error(openai.RateLimitError, 429, GROQ_TOO_LARGE.format(limit=8000, requested=int(size / 3.6) + 1800))
+    assert_valid_history(messages)
+    assert "TASK-START" in messages[1]["content"] and "TASK-END" in messages[1]["content"]
+    role = role_of(messages)
+    n = count[role] = count.get(role, 0) + 1
+    if messages[-1] == serve.WRAP_UP or n % 25 == 0:
+      return reply(verdicts.pop(0) if role == "verifier" else {"planner": BIG_PLAN, "worker": "S" * 1500}[role])
+    return reply(tool=(f"{role}{n}", "bash", {"command": f"cat {n}"}))
+
+  _, slept = use_model(monkeypatch, answer)
+  session = FakeSession(output="12.5 kip \u2022 " * 2000)
+  session.instruction = "TASK-START " + "t" * 7900 + " TASK-END"
+  asyncio.run(serve.solve(session))
+  [report] = reports(session)
+  assert report["error"] is None and report["fix_rounds"] == 1
+  assert [s for s, _ in report["stages"]] == ["plan", "work", "check0", "verify0", "fix1", "check1", "verify1"]
+  assert report["tokens"]["calls"] <= env["MAX_CALLS"] and slept == []

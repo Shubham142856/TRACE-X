@@ -104,14 +104,15 @@ TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "70000000"))
 # worker's first draft is the answer), which gives the ablation baseline.
 VERIFY = os.environ.get("TRACEX_VERIFY", "1") != "0"
 # Lean mode for low-quota keys (all 0 = unlimited): a hard cap on model calls
-# per task, per-role caps, a pause between calls, and a cap on the size of the
-# verifier's briefing. The worker leaves room under MAX_CALLS for checking and
+# per task, per-role caps, a pause between calls, and caps on the size of the
+# plan and of the verifier's briefing. The worker leaves room under MAX_CALLS for checking and
 # one fix round.
 MAX_CALLS = int(os.environ.get("MAX_CALLS", "0"))
 PLAN_MAX_CALLS = int(os.environ.get("PLAN_MAX_CALLS", "0"))
 VERIFY_MAX_CALLS = int(os.environ.get("VERIFY_MAX_CALLS", "0"))
 FIX_MAX_CALLS = int(os.environ.get("FIX_MAX_CALLS", "0"))
 MIN_CALL_INTERVAL_SEC = float(os.environ.get("MIN_CALL_INTERVAL_SEC", "0"))
+PLAN_CHARS = int(os.environ.get("PLAN_CHARS", "0"))
 REVIEW_CHARS = int(os.environ.get("REVIEW_CHARS", "0"))
 # HTTP 429 handling: wait this long between tries, up to this much per task.
 RATE_LIMIT_WAIT_SEC = float(os.environ.get("RATE_LIMIT_WAIT_SEC", "60"))
@@ -174,6 +175,11 @@ hold, and how to check the result.
 End the plan with a fenced ```json block listing the deliverables, like
 {{"deliverables": [{{"path": "/abs/path/report.pdf", "format": "pdf"}}], "hard_constraints": ["..."]}}
 Use absolute paths exactly as the task gives them. Directories may be listed with format "dir"."""
+
+PLAN_LIMIT = """
+
+Keep the whole plan, including the json block, under {chars} characters: short lists instead of tables, no \
+repetition of the task text, only what the engineer needs."""
 
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}.{mcp} A plan for the task follows it; use it, and correct it where the \
@@ -573,10 +579,14 @@ class Run:
     Returns:
       Whether the history got shorter.
     """
-    before = len(json.dumps(messages))
+
+    def size():
+      return len(json.dumps(messages, ensure_ascii=False))
+
+    before = size()
 
     def fits():
-      return len(json.dumps(messages)) <= before * keep
+      return size() <= before * keep
 
     def turns():
       return [n for n, m in enumerate(messages) if m.get("tool_calls")]
@@ -598,7 +608,7 @@ class Run:
         cut(m, limit=True)
     self.drop_turns(messages, turns, fits, 1)
 
-    after = len(json.dumps(messages))
+    after = size()
     await self.session.log(f"request too large: history cut from {before} to {after} characters")
     return after < before
 
@@ -925,9 +935,12 @@ async def carry_out(session, run):
   await run.connect_mcp()
   task = session.instruction
 
-  plan = await stage("plan", run.agent(run.conversation(PLANNER, task), "planner", until(1 - PLAN_SHARE)))
+  planner = PLANNER + (PLAN_LIMIT.format(chars=PLAN_CHARS) if PLAN_CHARS else "")
+  plan = await stage("plan", run.agent(run.conversation(planner, task), "planner", until(1 - PLAN_SHARE)))
   deliverables, constraints = parse_manifest(plan, task)
   run.deliverables = [d["path"] for d in deliverables]
+  if PLAN_CHARS:
+    plan = clip(plan, PLAN_CHARS)
   await session.log(f"plan: {plan[:1000]}")
   await session.log(f"manifest: {json.dumps(deliverables)[:2000]}")
 

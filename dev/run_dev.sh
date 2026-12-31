@@ -57,7 +57,7 @@ case "$MODE" in
       sed -i 's/^name: trace-x$/name: trace-x-baseline/; s/^env:$/env:\n  TRACEX_VERIFY: "0"/' "$VAR/submission.yaml"
     else
       # Gemini 4 Hydrogen's free tier allows about 20 calls a day, so this variant runs a tighter budget.
-      sed -i 's#^name: trace-x$#name: trace-x-gemini#; s#^model_api: .*#model_api: google-cloud/gemini-4-hydrogen#; s/MAX_CALLS: "70"/MAX_CALLS: "14"/; s/PLAN_MAX_CALLS: "6"/PLAN_MAX_CALLS: "2"/; s/VERIFY_MAX_CALLS: "5"/VERIFY_MAX_CALLS: "2"/; s/FIX_MAX_CALLS: "8"/FIX_MAX_CALLS: "2"/; s/MIN_CALL_INTERVAL_SEC: "7"/MIN_CALL_INTERVAL_SEC: "13"/; s/RESULT_CHARS: "8000"/RESULT_CHARS: "20000"/; s/REVIEW_CHARS: "24000"/REVIEW_CHARS: "60000"/' "$VAR/submission.yaml"
+      sed -i 's#^name: trace-x$#name: trace-x-gemini#; s#^model_api: .*#model_api: google-cloud/gemini-4-hydrogen#; s/MAX_CALLS: "70"/MAX_CALLS: "14"/; s/PLAN_MAX_CALLS: "6"/PLAN_MAX_CALLS: "2"/; s/VERIFY_MAX_CALLS: "5"/VERIFY_MAX_CALLS: "2"/; s/FIX_MAX_CALLS: "8"/FIX_MAX_CALLS: "2"/; s/MIN_CALL_INTERVAL_SEC: "7"/MIN_CALL_INTERVAL_SEC: "13"/; s/RESULT_CHARS: "8000"/RESULT_CHARS: "20000"/; s/PLAN_CHARS: "5000"/PLAN_CHARS: "0"/; s/REVIEW_CHARS: "16000"/REVIEW_CHARS: "60000"/' "$VAR/submission.yaml"
     fi
     git -C "$VAR" -c user.name=trace-x -c user.email=trace-x@localhost commit -qam "$MODE variant"
     mkdir -p "$ROOT/runs"
