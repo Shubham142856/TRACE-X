@@ -289,8 +289,13 @@ def test_read_file_refuses_binary_files():
   assert read("/w/c.csv") == "load,°C\n1,2"
 
 
-def test_call_to_a_tool_that_does_not_exist_is_retried_with_a_hint(monkeypatch):
-  errors = [api_error(openai.BadRequestError, 400, GROQ_BAD_TOOL)]
+@pytest.mark.parametrize("error", [
+    GROQ_BAD_TOOL,
+    "GroqException - Failed to parse tool call arguments as JSON (code: tool_use_failed)",
+    "GroqException - Parsing failed. The model generated output that could not be parsed. (code: output_parse_failed)",
+])
+def test_reply_the_provider_cannot_parse_is_retried_with_a_hint(monkeypatch, error):
+  errors = [api_error(openai.BadRequestError, 400, error)]
 
   def answer(messages):
     if errors:
@@ -300,7 +305,8 @@ def test_call_to_a_tool_that_does_not_exist_is_retried_with_a_hint(monkeypatch):
   model, _ = use_model(monkeypatch, answer)
   run = serve.Run(FakeSession())
   assert serve.parse_verdict(asyncio.run(run.agent(history(1), "verifier", 0))) == []
-  assert "plain text" in model.seen[1][-1]["content"]
+  hint = model.seen[1][-1]["content"]
+  assert "plain text" in hint and "bash" in hint
 
 
 def test_other_bad_requests_still_fail(monkeypatch):
@@ -354,7 +360,7 @@ def test_long_plan_is_capped_for_the_worker_but_keeps_task_and_manifest(monkeypa
   assert "5000 characters" in planner[0]["content"]
   assert len(worker[1]["content"]) < 5200 + len(session.instruction)
   assert worker[1]["content"].startswith(session.instruction) and "/w/out/a.xlsx" in worker[1]["content"]
-  assert reports(session)[0]["deliverables"] == ["/w/out/a.xlsx"]
+  assert reports(session)[0]["deliverables"] == ["/w/out/a.xlsx", "/w/out/memo.md"]  # the plan's file, then the task's
 
 
 def test_plan_is_untouched_without_a_cap(monkeypatch):
@@ -399,3 +405,84 @@ def test_submission_settings_fit_a_whole_task_under_8000_tokens_per_minute(monke
   assert report["error"] is None and report["fix_rounds"] == 1
   assert [s for s, _ in report["stages"]] == ["plan", "work", "check0", "verify0", "fix1", "check1", "verify1"]
   assert report["tokens"]["calls"] <= env["MAX_CALLS"] and slept == []
+
+
+# ---------------------------------------------------------------- unfinished work
+
+
+class DiskSession(LocalSession, FakeSession):
+  """A session whose commands and writes hit a real temporary folder."""
+
+  def __init__(self, folder):
+    FakeSession.__init__(self)
+    self.workdir = self.folder = str(folder)
+    self.target = os.path.join(self.folder, "memo.md")
+    self.instruction = "Summarise the loads."
+
+  log = FakeSession.log
+
+  async def write_file(self, path, content):
+    with open(path, "w") as f:
+      return f.write(content)
+
+
+def script(monkeypatch, session, worker):
+  """Runs a task with a plan for one file and the given worker replies (the last one repeats)."""
+  plan = '```json\n' + json.dumps({"deliverables": [{"path": session.target, "format": "md"}]}) + '\n```'
+  worker = list(worker)
+
+  def answer(messages):
+    role = role_of(messages)
+    if role != "worker":
+      return reply(plan if role == "planner" else '{"verdict": "PASS", "issues": []}')
+    return worker.pop(0) if len(worker) > 1 else worker[0]
+
+  model, _ = use_model(monkeypatch, answer)
+  final = asyncio.run(serve.solve(session))
+  return final, [m for m in model.seen if role_of(m) == "worker"], reports(session)[0]
+
+
+def test_worker_that_stops_before_its_files_exist_is_sent_back(monkeypatch, tmp_path):
+  session = DiskSession(tmp_path)
+  final, seen, report = script(monkeypatch, session, [
+      reply("I have listed the folder. The next step is to create the file."),
+      reply(tool=("c1", "write_file", {"path": session.target, "content": "12.5 kip"})),
+      reply("Wrote the memo."),
+  ])
+  assert final == "Wrote the memo." and open(session.target).read() == "12.5 kip"
+  assert session.target in seen[1][-1]["content"]
+  assert report["sent_back"] == 1 and report["fix_rounds"] == 0 and report["error"] is None
+
+
+def test_worker_with_finished_files_is_not_sent_back(monkeypatch, tmp_path):
+  session = DiskSession(tmp_path)
+  (tmp_path / "memo.md").write_text("done")
+  final, seen, report = script(monkeypatch, session, [reply("Done.")])
+  assert final == "Done." and len(seen) == 1 and report["sent_back"] == 0
+
+
+def test_worker_that_never_starts_is_not_sent_back_forever(monkeypatch, tmp_path):
+  monkeypatch.setattr(serve, "MAX_FIX_ROUNDS", 0)
+  _, seen, report = script(monkeypatch, DiskSession(tmp_path), [reply("Next I will create the file.")])
+  assert len(seen) == 1 + serve.IDLE_SEND_BACKS and report["sent_back"] == serve.IDLE_SEND_BACKS
+
+
+def test_baseline_without_checks_is_not_sent_back(monkeypatch, tmp_path):
+  monkeypatch.setattr(serve, "VERIFY", False)
+  final, seen, report = script(monkeypatch, DiskSession(tmp_path), [reply("Next I will create the file.")])
+  assert len(seen) == 1 and report["sent_back"] == 0
+
+
+def test_worker_out_of_calls_is_not_sent_back(monkeypatch, tmp_path):
+  monkeypatch.setattr(serve, "MAX_CALLS", 6)
+  monkeypatch.setattr(serve, "VERIFY_MAX_CALLS", 2)
+  monkeypatch.setattr(serve, "FIX_MAX_CALLS", 2)
+  _, seen, report = script(monkeypatch, DiskSession(tmp_path), [reply("Next I will create the file.")])
+  assert report["tokens"]["calls"] <= 6
+
+
+def test_manifest_adds_output_files_named_in_the_task():
+  plan = '```json\n{"deliverables": [{"path": "/w/output/calc.pdf", "format": "pdf"}]}\n```'
+  task = "Read `/w/input/brief.md` first; write your deliverable to `/w/output/submission.zip`. Save /w/output/calc.pdf too."
+  d, _ = serve.parse_manifest(plan, task)
+  assert d == [{"path": "/w/output/calc.pdf", "format": "pdf"}, {"path": "/w/output/submission.zip", "format": "zip"}]

@@ -74,14 +74,19 @@ CONTEXT_FULL = re.compile(
 TOO_LARGE = re.compile(r"request too large", re.I)
 TOO_LARGE_BY = re.compile(r"limit (\d+), requested (\d+)", re.I)
 # Some models call a tool that was not offered (gpt-oss answers "JSON" requests
-# with a call to a `JSON` tool), which Groq refuses with HTTP 400.
-BAD_TOOL_CALL = re.compile(r"tool_use_failed|tool call validation failed", re.I)
+# with a call to a `JSON` tool) or write a reply the provider cannot parse, which
+# Groq refuses with HTTP 400.
+BAD_TOOL_CALL = re.compile(
+    r"tool_use_failed|tool call validation failed|output_parse_failed|parsing failed",
+    re.I,
+)
 BAD_TOOL_HINT = {
     "role": "user",
     "content": (
-        "Your last reply was rejected: it called a tool that is not offered, or"
-        " its arguments were not valid JSON. Call only the tools you were given."
-        " To give your answer, reply in plain text without calling a tool."
+        "Your last reply was rejected: it could not be read, it called a tool"
+        " that is not offered, or its arguments were not valid JSON. Call only the"
+        " tools you were given; ls, python and every other command run through the"
+        " bash tool. To give your answer, reply in plain text without calling a tool."
     ),
 }
 CUT_KEEP = 1000
@@ -90,6 +95,14 @@ KEEP_TURNS = 4  # the newest tool turns, dropped only as a last resort
 DROPPED = "[Earlier steps were removed to save context; files you wrote are still there. Among them:]"
 DROPPED_LINES = 12
 MAX_NUDGES = 3
+# A worker that stops while required files are missing is sent back to work: at
+# most this often without a tool call in between, and this often in all.
+IDLE_SEND_BACKS = 3
+MAX_SEND_BACKS = 12
+SEND_BACK = """You are not done: these required files do not exist yet or are empty:
+{files}
+Do not describe next steps. Call a tool now: read the sources you still need, compute, and write every file complete. \
+Answer in text only once all of them exist."""
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
 PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.1"))
@@ -384,7 +397,7 @@ class Run:
     self.tokens = {"input": 0, "output": 0, "cached": 0, "calls": 0}
     self.started = time.monotonic()
     self.stages = []  # (stage, seconds)
-    self.report = {"checker": [], "verifier": [], "fix_rounds": 0}
+    self.report = {"checker": [], "verifier": [], "fix_rounds": 0, "sent_back": 0}
     self.rate_limited = 0.0  # seconds spent waiting out HTTP 429
     self.role_calls = {}  # model calls per role
     self.reserve = 0  # calls the current step must leave for later steps
@@ -628,10 +641,23 @@ class Run:
       old = note["content"].split("\n")[1:]
       note["content"] = "\n".join([DROPPED] + (old + lines)[-DROPPED_LINES:])
 
-  async def agent(self, messages, role, until, final=False):
-    """Runs the tool-calling loop until the model answers (plan-verify loop)."""
+  async def agent(self, messages, role, until, final=False, missing=None):
+    """Runs the tool-calling loop until the model answers (plan-verify loop).
+
+    Args:
+      messages: The conversation, extended in place.
+      role: planner, worker, fixer or verifier.
+      until: Seconds that must be left for later steps.
+      final: Whether the answer is the task's final message.
+      missing: Optional async function returning the required files that do not
+        exist yet; while there are any, an answer sends the model back to work.
+
+    Returns:
+      The model's answer.
+    """
     session, tools = self.session, self.tools("worker" if role == "fixer" else role)
     nudges, head, waits = 0, "", iter(RETRY_WAITS)
+    idle, sent_back = 0, 0
     while True:
       if MIN_CALL_INTERVAL_SEC:
         pause = self.last_call + MIN_CALL_INTERVAL_SEC - time.monotonic()
@@ -684,14 +710,22 @@ class Run:
         if message.content:
           messages.append(turn)
         if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
-          return text
+          can_go_on = missing and not wrap_up and idle < IDLE_SEND_BACKS and sent_back < MAX_SEND_BACKS
+          files = await missing() if can_go_on else []
+          if not files:
+            return text
+          idle, sent_back, nudges, head = idle + 1, sent_back + 1, 0, ""
+          self.report["sent_back"] += 1
+          await session.log(f"{role} stopped with {len(files)} files missing; sent back to work")
+          messages.append({"role": "user", "content": SEND_BACK.format(files="\n".join(f"- {f}" for f in files))})
+          continue
         nudges, head = nudges + 1, text
         messages.append({
             "role": "user",
             "content": "Your reply was cut off; continue where it stopped." if cut else "Continue, and finish with your answer.",
         })
         continue
-      nudges, head = 0, ""
+      nudges, head, idle = 0, "", 0
       messages.append(turn)
       for call in turn["tool_calls"]:
         await session.log(f"{role} {call['function']['name']} {call['function']['arguments'][:200]}")
@@ -712,11 +746,15 @@ class Run:
 PATH_RE = re.compile(r"(?<![\w.])(/(?:[\w.@+-]+/)*[\w.@+-]+\.[A-Za-z0-9]{1,6})(?![\w/])")
 
 
+OUTPUT_VERB = re.compile(r"\b(write|save|submit|deliver|create|produce|export)\b", re.I)
+
+
 def parse_manifest(plan, instruction):
   """Returns the deliverables (path, format) named by the plan or the task.
 
-  Reads the plan's last fenced JSON block; falls back to absolute file paths
-  quoted in the task instruction.
+  Reads the plan's last fenced JSON block and adds the files the task says to
+  write that the plan left out; without a block, uses every absolute file path
+  in the task instruction.
 
   Args:
     plan: The planner's reply.
@@ -743,7 +781,13 @@ def parse_manifest(plan, instruction):
       if p not in seen:
         seen.add(p)
         deliverables.append({"path": p, "format": p.rsplit(".", 1)[-1]})
-  return deliverables[:40], constraints
+  named, added = {d["path"] for d in deliverables}, []
+  for m in PATH_RE.finditer(instruction):
+    clause = re.split(r"[.;]\s|\n", instruction[: m.start()])[-1]
+    if m[1] not in named and OUTPUT_VERB.search(clause):
+      named.add(m[1])
+      added.append({"path": m[1], "format": m[1].rsplit(".", 1)[-1]})
+  return deliverables[: 40 - len(added)] + added, constraints
 
 
 # The checker runs inside the task container with plain POSIX tools (and
@@ -944,10 +988,15 @@ async def carry_out(session, run):
   await session.log(f"plan: {plan[:1000]}")
   await session.log(f"manifest: {json.dumps(deliverables)[:2000]}")
 
+  async def missing():
+    issues = await deterministic_check(session, deliverables)
+    return [i["deliverable"] for i in issues if i["root_cause"] == "missing_deliverable"]
+
+  unfinished = missing if VERIFY else None
   work = run.conversation(WORKER, f"{task}\n\n## Plan\n{plan}")
   if VERIFY and MAX_CALLS:
     run.reserve = (VERIFY_MAX_CALLS or 6) + (FIX_MAX_CALLS or 8)
-  summary = await stage("work", run.agent(work, "worker", until(CHECK_SHARE), final=True))
+  summary = await stage("work", run.agent(work, "worker", until(CHECK_SHARE), final=True, missing=unfinished))
   run.reserve = 0
 
   verdict_issues = []
@@ -990,7 +1039,7 @@ async def carry_out(session, run):
         break
       work.append({"role": "user", "content": recovery_prompt(todo)})
       run.report["fix_rounds"] += 1
-      summary = await stage(f"fix{round_no + 1}", run.agent(work, "fixer", WRAP_UP_SEC, final=True)) or summary
+      summary = await stage(f"fix{round_no + 1}", run.agent(work, "fixer", WRAP_UP_SEC, final=True, missing=unfinished)) or summary
       if not can_verify:
         break
 
