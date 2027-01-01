@@ -1,11 +1,12 @@
 # Free GLM mode: caps that fit OpenRouter's free models for an account without credit (50 requests a day, 20 a
 # minute, but large requests). `dev/run_dev.sh glm-free` puts them over submission.yaml's settings.
 MAX_OUTPUT_TOKENS=32000
-MAX_CALLS=42
-PLAN_MAX_CALLS=5
-VERIFY_MAX_CALLS=3
+MAX_CALLS=45
+PLAN_MAX_CALLS=7
+VERIFY_MAX_CALLS=2
 FIX_MAX_CALLS=8
 MAX_FIX_ROUNDS=1
 MIN_CALL_INTERVAL_SEC=4
 RESULT_CHARS=40000
 MODEL_RETRIES=0
+KEEP_PLAN_READING=1

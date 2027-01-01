@@ -64,6 +64,7 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 | `MODEL_RETRIES` | `5` | Instant retries of a failed model call, before the waits below |
 | `RATE_LIMIT_WAIT_SEC` / `RATE_LIMIT_PATIENCE_SEC` | `60` / `5400` | How long to wait out HTTP 429 per try / per task |
 | `MAX_CALLS`, `PLAN_MAX_CALLS`, `VERIFY_MAX_CALLS`, `FIX_MAX_CALLS` | `0` (no cap) | Lean mode: model calls per task and per role; the worker leaves room for checking and one fix |
+| `KEEP_PLAN_READING` | `0` | `1`: the worker goes on from the planner's conversation with all it read (fewer calls, more tokens) |
 | `MIN_CALL_INTERVAL_SEC`, `RESULT_CHARS`, `PLAN_CHARS`, `REVIEW_CHARS` | `0`, `20000`, `0`, `0` | Lean mode: pause between calls, tool-output size, plan size, verifier briefing size (0 = no cap) |
 
 ## Running the dev set

@@ -833,3 +833,69 @@ def test_low_quota_modes_do_not_spend_calls_on_instant_retries():
   assert lean_env()["MODEL_RETRIES"] == 0
   assert lean_env("free_settings.txt")["MODEL_RETRIES"] == 0
   assert lean_env("free_settings.txt")["MAX_CALLS"] <= 45  # OpenRouter's free models: 50 requests a day
+
+
+def plan_reply(session):
+  return reply('```json\n' + json.dumps({"deliverables": [{"path": session.target, "format": "md"}]}) + '\n```')
+
+
+def by_role(monkeypatch, session, **steps):
+  """Runs a task with scripted replies per role; returns the model's requests and the report."""
+  steps = {k: list(v) for k, v in steps.items()}
+
+  def answer(messages):
+    left = steps.get(role_of(messages))
+    if not left:
+      return reply('{"verdict": "PASS", "issues": []}')
+    return left.pop(0) if len(left) > 1 else left[0]
+
+  model, _ = use_model(monkeypatch, answer)
+  asyncio.run(serve.solve(session))
+  return model.seen, reports(session)[0]
+
+
+def test_worker_can_keep_what_the_planner_read(monkeypatch, tmp_path):
+  monkeypatch.setattr(serve, "KEEP_PLAN_READING", True)
+  small_budget(monkeypatch, calls=14)
+  session = in_folder(project(tmp_path))
+  seen, _ = by_role(monkeypatch, session, planner=[run_bash(READ_ALL), plan_reply(session)], worker=[write_memo(session), reply("Done.")])
+  first = next(m for m in seen if role_of(m) == "worker")
+  text = json.dumps(first)
+  assert "text of project/10_loads/criteria_rev2.pdf" in text  # the planner's tool result
+  assert '\\"deliverables\\"' in text  # and its plan
+  assert sum("replies for this step" in str(m.get("content")) for m in first) == 1  # the planner's own limit is gone
+  assert serve.WRAP_UP not in first
+  for messages in seen:
+    assert_valid_history(messages)
+
+
+def test_worker_starts_from_the_plan_alone_by_default(monkeypatch, tmp_path):
+  session = in_folder(project(tmp_path))
+  seen, _ = by_role(monkeypatch, session, planner=[run_bash(READ_ALL), plan_reply(session)], worker=[write_memo(session), reply("Done.")])
+  assert "text of project/10_loads" not in json.dumps(next(m for m in seen if role_of(m) == "worker"))
+
+
+def test_a_missing_file_goes_to_the_fixer_without_a_review(monkeypatch, tmp_path):
+  small_budget(monkeypatch, calls=12)
+  session = DiskSession(tmp_path)
+  seen, report = by_role(monkeypatch, session, planner=[plan_reply(session)], worker=[run_bash("ls")] * 8 + [write_memo(session), reply("Done.")])
+  stages = [s[0] for s in report["stages"]]
+  assert stages[:4] == ["plan", "work", "check0", "fix1"]
+
+
+def test_model_halfway_without_files_is_told_to_write_a_first_version(monkeypatch, tmp_path):
+  small_budget(monkeypatch, calls=17)  # 12 replies for the worker
+  session = DiskSession(tmp_path)
+  seen, _ = by_role(monkeypatch, session, planner=[plan_reply(session)], worker=[run_bash("ls", f"c{i}") for i in range(30)])
+  work = [m for m in seen if role_of(m) == "worker"]
+  drafts = [n for n, m in enumerate(work) if any(serve.FIRST_VERSION.split("{")[0] in str(x.get("content")) for x in m)]
+  assert drafts and drafts[0] == 6
+  note = next(x["content"] for x in work[6] if serve.FIRST_VERSION.split("{")[0] in str(x.get("content")))
+  assert session.target in note
+
+
+def test_model_halfway_with_its_files_written_is_left_alone(monkeypatch, tmp_path):
+  small_budget(monkeypatch, calls=17)
+  session = DiskSession(tmp_path)
+  seen, _ = by_role(monkeypatch, session, planner=[plan_reply(session)], worker=[write_memo(session)] + [run_bash("ls", f"c{i}") for i in range(30)])
+  assert not any(serve.FIRST_VERSION.split("{")[0] in json.dumps(m) for m in seen)

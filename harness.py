@@ -62,10 +62,17 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
-# A step with a call limit is told so at its start, and told to finish its files
-# when about a third of its replies are left.
+# A step with a call limit is told so at its start, told to write a first version
+# if files are still missing halfway, and told to finish its files when about a
+# third of its replies are left.
 BUDGET = """You have {n} replies for this step, counting the last one, and no more. Make several tool calls in one \
-reply, and read or compute several things in one call, so that every reply does a lot."""
+reply, and read or compute several things in one call, so that every reply does a lot: write a script, run it and \
+print what you need to check in the same reply, and do not open again what is shown above."""
+FIRST_VERSION = """Half of your replies are used ({n} are left) and these required files are missing or not filled in:
+{files}
+Before any more analysis, write a complete first version of each with one script, from the results you have, that you \
+can run again when they improve. A file that is not there scores nothing, however good the analysis is. Say in the \
+files which values are not final."""
 FINISH_FILES = """Only {n} replies are left for this step. Write every deliverable that is not final now, filled with \
 the values you have worked out, and rebuild any archive that holds them; improve them with what is left."""
 RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "20000"))
@@ -165,6 +172,11 @@ PLAN_MAX_CALLS = int(os.environ.get("PLAN_MAX_CALLS", "0"))
 VERIFY_MAX_CALLS = int(os.environ.get("VERIFY_MAX_CALLS", "0"))
 FIX_MAX_CALLS = int(os.environ.get("FIX_MAX_CALLS", "0"))
 MIN_CALL_INTERVAL_SEC = float(os.environ.get("MIN_CALL_INTERVAL_SEC", "0"))
+# Whether the worker goes on from the planner's conversation, with all it read,
+# instead of from its plan alone: saves calls, costs tokens.
+KEEP_PLAN_READING = os.environ.get("KEEP_PLAN_READING", "0") == "1"
+CARRY_ON = """That was the planning. Now carry out the plan as the engineer described at the start; correct it where the \
+files show it is wrong. What you read above still holds."""
 PLAN_CHARS = int(os.environ.get("PLAN_CHARS", "0"))
 REVIEW_CHARS = int(os.environ.get("REVIEW_CHARS", "0"))
 # HTTP 429 handling: wait this long between tries, up to this much per task.
@@ -762,7 +774,7 @@ class Run:
       old = note["content"].split("\n")[1:]
       note["content"] = "\n".join([DROPPED] + (old + lines)[-DROPPED_LINES:])
 
-  async def agent(self, messages, role, until, final=False, missing=None):
+  async def agent(self, messages, role, until, final=False, missing=None, unfinished=None):
     """Runs the tool-calling loop until the model answers (plan-verify loop).
 
     Args:
@@ -772,6 +784,8 @@ class Run:
       final: Whether the answer is the task's final message.
       missing: Optional async function returning what is still to do, or "";
         while there is something, an answer sends the model back to work with it.
+      unfinished: Optional async function listing the required files that are
+        missing or not filled in, asked halfway through a call limit.
 
     Returns:
       The model's answer.
@@ -782,7 +796,9 @@ class Run:
     budget = self.replies_left(role)
     if budget is not None and budget > 1:
       messages.append({"role": "user", "content": BUDGET.format(n=budget)})
-    finish_at = max(3, budget // 3) if final and budget is not None and budget > 4 else 0
+    limited = final and budget is not None and budget > 4
+    finish_at = max(3, budget // 3) if limited else 0
+    draft_at = budget // 2 if limited and unfinished and budget // 2 > finish_at else 0
     while True:
       if MIN_CALL_INTERVAL_SEC:
         pause = self.last_call + MIN_CALL_INTERVAL_SEC - time.monotonic()
@@ -794,7 +810,12 @@ class Run:
         messages.append(dict(WRAP_UP))
       elif finish_at and self.replies_left(role) <= finish_at:
         messages.append({"role": "user", "content": FINISH_FILES.format(n=self.replies_left(role))})
-        finish_at = 0
+        finish_at = draft_at = 0
+      elif draft_at and self.replies_left(role) <= draft_at:
+        draft_at = 0
+        files = await unfinished()
+        if files:
+          messages.append({"role": "user", "content": FIRST_VERSION.format(n=self.replies_left(role), files="\n".join(files))})
       if left is None:
         timeout = None
       elif wrap_up:
@@ -1227,7 +1248,8 @@ async def carry_out(session, run):
     return run.source_note(remind=False)
 
   planner = PLANNER + (PLAN_LIMIT.format(chars=PLAN_CHARS) if PLAN_CHARS else "")
-  plan = await stage("plan", run.agent(run.conversation(planner, task + sources), "planner", until(1 - PLAN_SHARE), missing=unread))
+  planning = run.conversation(planner, task + sources)
+  plan = await stage("plan", run.agent(planning, "planner", until(1 - PLAN_SHARE), missing=unread))
   deliverables, constraints = parse_manifest(plan, task)
   run.deliverables = [d["path"] for d in deliverables]
   if PLAN_CHARS:
@@ -1240,21 +1262,30 @@ async def carry_out(session, run):
 
   run.documents = [d for d in run.documents if d not in run.deliverables]
 
-  async def missing():
-    files = [
+  async def files_to_do():
+    return [
         f"- {i['deliverable']}: {i['problem']}"
         for i in await check()
         if i["root_cause"] in ("missing_deliverable", "incomplete")
     ]
+
+  async def missing():
+    files = await files_to_do()
     if files and (run.opened or not run.documents):
       return SEND_BACK.format(files="\n".join(files))
     return run.source_note()
 
-  unfinished = missing if VERIFY else None
-  work = run.conversation(WORKER, f"{task}{sources}\n\n## Plan\n{plan}")
+  send_back, unfinished = (missing, files_to_do) if VERIFY else (None, None)
+  if KEEP_PLAN_READING:
+    limits = (WRAP_UP["content"], BUDGET.split("{")[0])
+    work = run.conversation(WORKER, task + sources)
+    work += [m for m in planning[2:] if not (m["role"] == "user" and m["content"].startswith(limits))]
+    work.append({"role": "user", "content": CARRY_ON})
+  else:
+    work = run.conversation(WORKER, f"{task}{sources}\n\n## Plan\n{plan}")
   if VERIFY and MAX_CALLS:
     run.reserve = (VERIFY_MAX_CALLS or 6) + (FIX_MAX_CALLS or 8)
-  summary = await stage("work", run.agent(work, "worker", until(CHECK_SHARE), final=True, missing=unfinished))
+  summary = await stage("work", run.agent(work, "worker", until(CHECK_SHARE), final=True, missing=send_back, unfinished=unfinished))
   run.reserve = 0
 
   verdict_issues = []
@@ -1265,7 +1296,9 @@ async def carry_out(session, run):
       issues = list(checker)
       left_calls = run.calls_left()
       can_verify = time_for(until(CHECK_SHARE / 2)) and not run.over_budget() and (left_calls is None or left_calls >= 4)
-      if can_verify:
+      # Nothing to review in a file that is not there: go straight to the fix.
+      absent = any(i["root_cause"] == "missing_deliverable" for i in checker)
+      if can_verify and not (absent and round_no < MAX_FIX_ROUNDS):
         review = (
             f"## Task\n{task}\n\n## Plan\n{plan}\n\n## Evidence ledger\n{ledger_text(run.ledger)}"
             f"\n\n## Automatic file check\n"
@@ -1297,7 +1330,7 @@ async def carry_out(session, run):
         break
       work.append({"role": "user", "content": recovery_prompt(todo)})
       run.report["fix_rounds"] += 1
-      summary = await stage(f"fix{round_no + 1}", run.agent(work, "fixer", WRAP_UP_SEC, final=True, missing=unfinished)) or summary
+      summary = await stage(f"fix{round_no + 1}", run.agent(work, "fixer", WRAP_UP_SEC, final=True, missing=send_back, unfinished=unfinished)) or summary
       if not can_verify:
         break
 
