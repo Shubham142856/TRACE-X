@@ -375,10 +375,10 @@ def test_plan_is_untouched_without_a_cap(monkeypatch):
 
 
 def lean_env():
-  """submission.yaml's settings with dev/lean.env on top, as `dev/run_dev.sh lean` runs them."""
+  """submission.yaml's settings with dev/lean_settings.txt on top, as `dev/run_dev.sh lean` runs them."""
   root = os.path.dirname(serve.__file__)
   env = dict(re.findall(r'^  ([A-Z_]+): "(\d+)"', open(os.path.join(root, "submission.yaml")).read(), re.M))
-  lean = dict(re.findall(r"^([A-Z_]+)=(\d+)$", open(os.path.join(root, "dev", "lean.env")).read(), re.M))
+  lean = dict(re.findall(r"^([A-Z_]+)=(\d+)$", open(os.path.join(root, "dev", "lean_settings.txt")).read(), re.M))
   assert lean and set(lean) <= set(env)  # the script can only change settings submission.yaml lists
   return {k: int(v) for k, v in {**env, **lean}.items()}
 

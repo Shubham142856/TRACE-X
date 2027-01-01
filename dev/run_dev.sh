@@ -10,7 +10,7 @@
 #
 #   dev/run_dev.sh check                       # build + model + smoke + MCP check (kit check)
 #   TASKS=a,b dev/run_dev.sh run               # run dev tasks on gpt-oss-120b and export artifacts/
-#   TASKS=a dev/run_dev.sh lean                # same harness with dev/lean.env, for Groq's free tier (not exported)
+#   TASKS=a dev/run_dev.sh lean                # same harness with dev/lean_settings.txt, for Groq's free tier (not exported)
 #   TASKS=a dev/run_dev.sh gemini              # same harness on Gemini 4 Hydrogen (comparison, not exported)
 #   TASKS=a,b dev/run_dev.sh baseline          # gpt-oss-120b with TRACE-X's check/verify/fix off (ablation)
 #   dev/run_dev.sh artifacts                   # validate artifacts/ (kit artifacts)
@@ -76,7 +76,7 @@ case "$MODE" in
     if [ "$MODE" = baseline ]; then
       sed -i 's/^name: trace-x$/name: trace-x-baseline/; s/^env:$/env:\n  TRACEX_VERIFY: "0"/' "$VAR/submission.yaml"
     else
-      apply_settings "$VAR/submission.yaml" $(grep -v '^#' "$ROOT/dev/lean.env")
+      apply_settings "$VAR/submission.yaml" $(grep -v '^#' "$ROOT/dev/lean_settings.txt")
       sed -i "s/^name: trace-x$/name: trace-x-$MODE/" "$VAR/submission.yaml"
       if [ "$MODE" = gemini ]; then
         # Gemini 4 Hydrogen's free tier allows about 20 calls a day, so this variant runs a tighter budget.

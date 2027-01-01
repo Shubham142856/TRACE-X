@@ -1,6 +1,6 @@
 # TRACE-X: self-correcting engineering agent harness for Physical-Engineering's Last Exam.
 # Built on the PLE plan-verify starter (Apache-2.0, Google LLC).
-# README.md lists every setting; dev/lean.env holds the tighter caps for free-tier dev runs.
+# README.md lists every setting; dev/lean_settings.txt holds the tighter caps for free-tier dev runs.
 name: trace-x
 model_api: google-cloud/gpt-oss-120b
 install: >-

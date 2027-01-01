@@ -1,0 +1,12 @@
+# Lean mode: caps that fit Groq's free tier for gpt-oss-120b (8,000 tokens a minute, 100 calls and 200,000
+# tokens a day). `dev/run_dev.sh lean` puts them over submission.yaml's settings.
+MAX_OUTPUT_TOKENS=8000
+MAX_CALLS=70
+PLAN_MAX_CALLS=6
+VERIFY_MAX_CALLS=5
+FIX_MAX_CALLS=8
+MAX_FIX_ROUNDS=1
+MIN_CALL_INTERVAL_SEC=7
+RESULT_CHARS=8000
+PLAN_CHARS=5000
+REVIEW_CHARS=16000

@@ -46,7 +46,7 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 | `harness.py` | The harness: roles, tools, MCP, ledger, checker, verifier, recovery, governor |
 | `taskbridge.py` | PLE serve protocol (unchanged from the PLE samples) |
 | `submission.yaml` | Model (`google-cloud/gpt-oss-120b`), install and serve commands, run settings |
-| `dev/lean.env` | Tighter caps for dev runs on Groq's free tier |
+| `dev/lean_settings.txt` | Tighter caps for dev runs on Groq's free tier |
 | `dev/run_dev.sh` | Runs the kit check, dev tasks, the ablation baseline and the artifact check |
 | `dev/aistudio_proxy.yaml` | Local-only LiteLLM proxy: `gpt-oss-120b` from a Groq key, `gemini-4-hydrogen` from a Google AI Studio key |
 | `tests/` | Offline tests of the checker, manifest, verdict parsing and recovery prompt |
