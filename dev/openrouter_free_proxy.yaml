@@ -1,0 +1,13 @@
+# LiteLLM proxy for free dev runs on OpenRouter: GLM 5.3's free variant stands in for GLM 5.2.
+# The kit only takes the names of accepted models, so it is served as glm-5.2. It is NOT GLM 5.2: use these
+# runs to test the harness, never as the entry's artifacts or as GLM 5.2 results.
+# data_collection: deny and zdr keep the gated dev-set files away from hosts that store or train on prompts.
+model_list:
+  - {model_name: glm-5.2, litellm_params: &glm {model: "openrouter/z-ai/glm-5.3:free", api_key: os.environ/OPENROUTER_API_KEY, num_retries: 0, allowed_openai_params: [reasoning_effort], extra_body: {provider: {data_collection: deny, zdr: true}}}}
+  - {model_name: glm-5.2-judge, litellm_params: *glm}
+litellm_settings:
+  drop_params: true
+  num_retries: 0
+  request_timeout: 1800
+general_settings:
+  master_key: os.environ/MODEL_PROXY_KEY

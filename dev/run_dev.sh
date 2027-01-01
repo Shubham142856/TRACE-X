@@ -5,13 +5,16 @@
 #   GROQ_API_KEY    Groq key: serves gpt-oss-120b, the entry's dev model (free tier: about 100 calls a day)
 #   OPENROUTER_API_KEY  OpenRouter key: serves gpt-oss-120b instead of Groq when set (pay as you go, no daily cap).
 #                   In a cloud session whose network proxy holds the key, set it to any placeholder.
-#   GEMINI_API_KEY  Google AI Studio key: Gemini 4 Hydrogen, the judge and the second model for comparison
+#   GEMINI_API_KEY  Google AI Studio key with billing on: Gemini 4 Hydrogen, for comparison. Google may use what
+#                   the free tier is sent to improve its products, which the dataset's terms do not allow; set
+#                   GEMINI_BILLED=1 to confirm that billing is on.
 #   HF_TOKEN        Hugging Face read token, after accepting the dataset's terms on its page
 #
 #   dev/run_dev.sh check                       # build + model + smoke + MCP check (kit check)
 #   TASKS=a,b dev/run_dev.sh run               # run dev tasks on gpt-oss-120b and export artifacts/
 #   TASKS=a dev/run_dev.sh lean                # same harness with dev/lean_settings.txt, for Groq's free tier (not exported)
 #   TASKS=a dev/run_dev.sh glm                 # same harness on GLM 5.2 through OpenRouter (comparison, not exported)
+#   TASKS=a dev/run_dev.sh glm-free            # same harness on OpenRouter's free GLM 5.3 (harness test only, not exported)
 #   TASKS=a dev/run_dev.sh gemini              # same harness on Gemini 4 Hydrogen (comparison, not exported)
 #   TASKS=a,b dev/run_dev.sh baseline          # gpt-oss-120b with TRACE-X's check/verify/fix off (ablation)
 #   dev/run_dev.sh artifacts                   # validate artifacts/ (kit artifacts)
@@ -21,11 +24,17 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WORK:-$HOME/ple-work}
 PLE_COMMIT=${PLE_COMMIT:-40357c967e22240509792623c54ffd4a61e044d3}
 # One proxy port per provider, so a live proxy never serves the other provider's run.
-if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+if [ "$MODE" = glm-free ]; then
+  : "${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY in your environment}"
+  PROXY_CONFIG=openrouter_free_proxy.yaml PORT=4002 JUDGE_MODEL=${JUDGE_MODEL:-glm-5.2}
+elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
   PROXY_CONFIG=openrouter_proxy.yaml PORT=4001
 else
   : "${GROQ_API_KEY:?set GROQ_API_KEY (Groq key) or OPENROUTER_API_KEY in your environment}"
   PROXY_CONFIG=aistudio_proxy.yaml PORT=4000
+fi
+if [ "$MODE" = gemini ] && [ "${GEMINI_BILLED:-}" != 1 ]; then
+  echo "gemini mode sends task files to Google: turn on billing for the key, then set GEMINI_BILLED=1" >&2; exit 1
 fi
 mkdir -p "$WORK"
 
@@ -46,12 +55,12 @@ if ! curl -s -o /dev/null "http://127.0.0.1:$PORT/health/liveliness"; then
     --config "$ROOT/dev/$PROXY_CONFIG" --host 0.0.0.0 --port "$PORT" > "$WORK/proxy-$PORT.log" 2>&1 &
   for _ in $(seq 60); do curl -s -o /dev/null "http://127.0.0.1:$PORT/health/liveliness" && break; sleep 2; done
 fi
-ENV_FILE="$WORK/local.env"
+ENV_FILE="$WORK/local-$PORT.env"
 umask 077
 {
   echo "MODEL_PROXY_URL=http://localhost:$PORT"
   echo "MODEL_PROXY_KEY=$MODEL_PROXY_KEY"
-  echo "JUDGE_MODEL=${JUDGE_MODEL:-gemini-4-hydrogen}"
+  echo "JUDGE_MODEL=${JUDGE_MODEL:-gpt-oss-120b}"
   [ -n "${HF_TOKEN:-}" ] && echo "HF_TOKEN=$HF_TOKEN"
 } > "$ENV_FILE"
 
@@ -70,14 +79,17 @@ TASK_ARGS=()
 case "$MODE" in
   check) uv run python -m kit check "$ROOT" --env-file "$ENV_FILE" ;;
   run) uv run python eval/run.py "$ROOT" --env-file "$ENV_FILE" --trials 1 "${TASK_ARGS[@]}" ;;
-  baseline|gemini|glm|lean)
+  baseline|gemini|glm|glm-free|lean)
     VAR="$WORK/trace-x-$MODE"
-    rm -rf -- "$WORK/trace-x-baseline" "$WORK/trace-x-gemini" "$WORK/trace-x-lean" "$WORK/trace-x-glm"
+    rm -rf -- "$VAR"  # only this mode's copy: another mode may be running
     git clone -q "$ROOT" "$VAR"
     if [ "$MODE" = baseline ]; then
       sed -i 's/^name: trace-x$/name: trace-x-baseline/; s/^env:$/env:\n  TRACEX_VERIFY: "0"/' "$VAR/submission.yaml"
     elif [ "$MODE" = glm ]; then
       sed -i 's#^name: trace-x$#name: trace-x-glm#; s#^model_api: .*#model_api: google-cloud/glm-5.2#' "$VAR/submission.yaml"
+    elif [ "$MODE" = glm-free ]; then
+      apply_settings "$VAR/submission.yaml" $(grep -v '^#' "$ROOT/dev/free_settings.txt")
+      sed -i 's#^name: trace-x$#name: trace-x-glm53-free#; s#^model_api: .*#model_api: google-cloud/glm-5.2#' "$VAR/submission.yaml"
     else
       apply_settings "$VAR/submission.yaml" $(grep -v '^#' "$ROOT/dev/lean_settings.txt")
       sed -i "s/^name: trace-x$/name: trace-x-$MODE/" "$VAR/submission.yaml"

@@ -374,11 +374,11 @@ def test_plan_is_untouched_without_a_cap(monkeypatch):
   assert BIG_PLAN in model.seen[1][1]["content"] and "characters" not in model.seen[0][0]["content"]
 
 
-def lean_env():
-  """submission.yaml's settings with dev/lean_settings.txt on top, as `dev/run_dev.sh lean` runs them."""
+def lean_env(name="lean_settings.txt"):
+  """submission.yaml's settings with a dev settings file on top, as dev/run_dev.sh runs them."""
   root = os.path.dirname(serve.__file__)
   env = dict(re.findall(r'^  ([A-Z_]+): "(\d+)"', open(os.path.join(root, "submission.yaml")).read(), re.M))
-  lean = dict(re.findall(r"^([A-Z_]+)=(\d+)$", open(os.path.join(root, "dev", "lean_settings.txt")).read(), re.M))
+  lean = dict(re.findall(r"^([A-Z_]+)=(\d+)$", open(os.path.join(root, "dev", name)).read(), re.M))
   assert lean and set(lean) <= set(env)  # the script can only change settings submission.yaml lists
   return {k: int(v) for k, v in {**env, **lean}.items()}
 
@@ -791,3 +791,45 @@ def test_file_list_names_the_shared_folder_once():
 def test_lean_mode_waits_out_the_daily_limit_within_the_task_time():
   """Groq's free tier refills its daily tokens all day, so waiting beats giving up."""
   assert 4 * 3600 <= lean_env()["RATE_LIMIT_PATIENCE_SEC"] < 6 * 3600
+
+
+# ---------------------------------------------------------------- a small call budget
+
+
+def small_budget(monkeypatch, calls=12):
+  monkeypatch.setattr(serve, "MAX_CALLS", calls)
+  for name in ("PLAN_MAX_CALLS", "VERIFY_MAX_CALLS", "FIX_MAX_CALLS"):
+    monkeypatch.setattr(serve, name, 2)
+
+
+def test_model_is_told_how_many_replies_it_has(monkeypatch, tmp_path):
+  small_budget(monkeypatch)
+  session = DiskSession(tmp_path)
+  write = reply(tool=("c1", "write_file", {"path": session.target, "content": "12.5 kip"}))
+  _, seen, _ = script(monkeypatch, session, [write, reply("Done.")])
+  # 12 calls, 1 spent on the plan and 4 kept for the check and the fix
+  assert "7 replies" in seen[0][-1]["content"] and seen[0][-1]["role"] == "user"
+
+
+def test_model_is_told_to_finish_its_files_before_the_budget_ends(monkeypatch, tmp_path):
+  small_budget(monkeypatch)
+  session = DiskSession(tmp_path)
+  reads = [run_bash("ls", f"c{i}") for i in range(20)]
+  _, seen, _ = script(monkeypatch, session, reads)
+  notes = [m["content"] for m in seen[6] if m["role"] == "user" and serve.FINISH_FILES.split("{")[0] in m["content"]]
+  assert len(notes) == 1
+  for messages in seen:
+    assert_valid_history(messages)
+
+
+def test_model_without_a_call_limit_is_told_nothing(monkeypatch, tmp_path):
+  session = DiskSession(tmp_path)
+  write = reply(tool=("c1", "write_file", {"path": session.target, "content": "12.5 kip"}))
+  _, seen, _ = script(monkeypatch, session, [write, reply("Done.")])
+  assert not any("replies" in str(m["content"]) for m in seen[0][1:])
+
+
+def test_low_quota_modes_do_not_spend_calls_on_instant_retries():
+  assert lean_env()["MODEL_RETRIES"] == 0
+  assert lean_env("free_settings.txt")["MODEL_RETRIES"] == 0
+  assert lean_env("free_settings.txt")["MAX_CALLS"] <= 45  # OpenRouter's free models: 50 requests a day

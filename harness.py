@@ -62,6 +62,12 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
+# A step with a call limit is told so at its start, and told to finish its files
+# when about a third of its replies are left.
+BUDGET = """You have {n} replies for this step, counting the last one, and no more. Make several tool calls in one \
+reply, and read or compute several things in one call, so that every reply does a lot."""
+FINISH_FILES = """Only {n} replies are left for this step. Write every deliverable that is not final now, filled with \
+the values you have worked out, and rebuild any archive that holds them; improve them with what is left."""
 RESULT_CHARS = int(os.environ.get("RESULT_CHARS", "20000"))
 RETRY_WAITS = (5, 15, 30, 60, 120)
 CONTEXT_FULL = re.compile(
@@ -168,7 +174,11 @@ RATE_LIMIT_PATIENCE_SEC = float(os.environ.get("RATE_LIMIT_PATIENCE_SEC", "5400"
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+# Instant retries by the client library, before the waits below. Each one can
+# count against a daily request limit.
+MODEL_RETRIES = int(os.environ.get("MODEL_RETRIES", "5"))
+
+client = openai.AsyncOpenAI(max_retries=MODEL_RETRIES, timeout=1800)
 
 ROOT_CAUSES = {
     "missing_deliverable": (
@@ -476,12 +486,18 @@ class Run:
     self.reserve = 0  # calls the current step must leave for later steps
     self.last_call = 0.0
 
+  def replies_left(self, role):
+    """Replies `role` has left, its answer included, or None without a limit."""
+    cap = {"planner": PLAN_MAX_CALLS, "verifier": VERIFY_MAX_CALLS, "fixer": FIX_MAX_CALLS}.get(role, 0)
+    left = [cap - self.role_calls.get(role, 0)] if cap else []
+    if MAX_CALLS:
+      left.append(MAX_CALLS - self.tokens["calls"] - self.reserve)
+    return min(left) if left else None
+
   def capped(self, role):
     """Whether `role` must wrap up now to stay inside the call budget."""
-    cap = {"planner": PLAN_MAX_CALLS, "verifier": VERIFY_MAX_CALLS, "fixer": FIX_MAX_CALLS}.get(role, 0)
-    if cap and self.role_calls.get(role, 0) >= cap - 1:
-      return True
-    return bool(MAX_CALLS) and self.tokens["calls"] >= MAX_CALLS - 1 - self.reserve
+    left = self.replies_left(role)
+    return left is not None and left <= 1
 
   def calls_left(self):
     return None if not MAX_CALLS else MAX_CALLS - self.tokens["calls"]
@@ -763,6 +779,10 @@ class Run:
     session, tools = self.session, self.tools("worker" if role == "fixer" else role)
     nudges, head, waits = 0, "", iter(RETRY_WAITS)
     idle, sent_back = 0, 0
+    budget = self.replies_left(role)
+    if budget is not None and budget > 1:
+      messages.append({"role": "user", "content": BUDGET.format(n=budget)})
+    finish_at = max(3, budget // 3) if final and budget is not None and budget > 4 else 0
     while True:
       if MIN_CALL_INTERVAL_SEC:
         pause = self.last_call + MIN_CALL_INTERVAL_SEC - time.monotonic()
@@ -772,6 +792,9 @@ class Run:
       wrap_up = (left is not None and left < until) or self.capped(role)
       if wrap_up and messages[-1:] != [WRAP_UP]:
         messages.append(dict(WRAP_UP))
+      elif finish_at and self.replies_left(role) <= finish_at:
+        messages.append({"role": "user", "content": FINISH_FILES.format(n=self.replies_left(role))})
+        finish_at = 0
       if left is None:
         timeout = None
       elif wrap_up:
