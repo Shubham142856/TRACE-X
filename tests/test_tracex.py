@@ -777,3 +777,17 @@ def test_placeholder_evidence_is_refused():
   assert record(source="", method="ASCE 7").startswith("error")
   assert run.ledger == []
   assert record(source="criteria_rev2.pdf p. 3", method="assumed uniform, clause 4.2").startswith("recorded")
+
+
+def test_file_list_names_the_shared_folder_once():
+  root = "/filesystem/a_long_task_folder_name__blind"
+  text = serve.file_list([f"{root}/library/code.pdf", f"{root}/project/10_loads/criteria.pdf", f"{root}/project/10_loads/wind.csv", f"{root}/task.md"])
+  assert text.count(root) == 1
+  for line in ("library/: code.pdf", "project/10_loads/: criteria.pdf, wind.csv", "task.md"):
+    assert line in text
+  assert serve.file_list([f"{root}/task.md"]) == f"- {root}/: task.md"
+
+
+def test_lean_mode_waits_out_the_daily_limit_within_the_task_time():
+  """Groq's free tier refills its daily tokens all day, so waiting beats giving up."""
+  assert 4 * 3600 <= lean_env()["RATE_LIMIT_PATIENCE_SEC"] < 6 * 3600

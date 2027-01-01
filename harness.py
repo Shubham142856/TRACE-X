@@ -363,11 +363,16 @@ def cut_arguments(text):
 
 
 def file_list(paths):
-  """Lists files by folder, one line each."""
+  """Lists files by folder, one line each, naming the folder they share once."""
   folders = {}
   for p in paths:
     folders.setdefault(os.path.dirname(p), []).append(os.path.basename(p))
-  return clip("\n".join(f"- {folder}/: {', '.join(names)}" for folder, names in folders.items()), FILE_LIST_CHARS)
+  shared = os.path.commonpath(list(folders)) if len(folders) > 1 else "/"
+  lines = [] if shared == "/" else [f"In {shared}/:"]
+  for folder, names in folders.items():
+    where = folder if shared == "/" else os.path.relpath(folder, shared)
+    lines.append(f"- {where}/: {', '.join(names)}")
+  return clip("\n".join(lines), FILE_LIST_CHARS)
 
 
 async def find_documents(session):
