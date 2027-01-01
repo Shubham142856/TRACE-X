@@ -5,6 +5,8 @@
 #   GROQ_API_KEY    Groq key: serves gpt-oss-120b, the entry's dev model (free tier: about 100 calls a day)
 #   OPENROUTER_API_KEY  OpenRouter key: serves gpt-oss-120b instead of Groq when set (pay as you go, no daily cap).
 #                   In a cloud session whose network proxy holds the key, set it to any placeholder.
+#   MODAL_URL, MODAL_API_KEY  gpt-oss-120b on your own Modal endpoint (address ending in /v1, and its proxy token
+#                   as <id>.<secret>): used first when MODAL_URL is set. No daily cap; uses Modal's GPU credit.
 #   GEMINI_API_KEY  Google AI Studio key with billing on: Gemini 4 Hydrogen, for comparison. Google may use what
 #                   the free tier is sent to improve its products, which the dataset's terms do not allow; set
 #                   GEMINI_BILLED=1 to confirm that billing is on.
@@ -27,6 +29,9 @@ PLE_COMMIT=${PLE_COMMIT:-40357c967e22240509792623c54ffd4a61e044d3}
 if [ "$MODE" = glm-free ]; then
   : "${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY in your environment}"
   PROXY_CONFIG=openrouter_free_proxy.yaml PORT=4002 JUDGE_MODEL=${JUDGE_MODEL:-glm-5.2}
+elif [ -n "${MODAL_URL:-}" ] && [ "$MODE" != glm ]; then
+  : "${MODAL_API_KEY:?set MODAL_API_KEY in your environment}"
+  PROXY_CONFIG=modal_proxy.yaml PORT=4003
 elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
   PROXY_CONFIG=openrouter_proxy.yaml PORT=4001
 else

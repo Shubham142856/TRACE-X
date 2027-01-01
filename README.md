@@ -50,6 +50,7 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 | `dev/lean_settings.txt` | Tighter caps for dev runs on Groq's free tier |
 | `dev/free_settings.txt`, `dev/openrouter_free_proxy.yaml` | Caps and local proxy for dev runs on OpenRouter's free GLM 5.3 |
 | `dev/run_dev.sh` | Runs the kit check, dev tasks, the ablation baseline and the artifact check |
+| `dev/modal_proxy.yaml` | Local proxy for `gpt-oss-120b` on your own Modal endpoint |
 | `dev/aistudio_proxy.yaml` | Local-only LiteLLM proxy: `gpt-oss-120b` from a Groq key, `gemini-4-hydrogen` from a Google AI Studio key |
 | `tests/` | Offline tests of the checker, manifest, verdict parsing and recovery prompt |
 
@@ -71,7 +72,8 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 
 Needs Linux with Docker, about 16 GB RAM and 60 GB disk. Set your keys as environment variables yourself, one per
 provider: `GROQ_API_KEY` (Groq, gpt-oss-120b) or `OPENROUTER_API_KEY` (OpenRouter, the same model without a daily
-cap; used when both are set), optionally `GEMINI_API_KEY` (Google AI Studio with billing on, Gemini 4 Hydrogen as
+cap; used when both are set), or `MODAL_URL` and `MODAL_API_KEY` (your own gpt-oss-120b endpoint on Modal; used
+first), optionally `GEMINI_API_KEY` (Google AI Studio with billing on, Gemini 4 Hydrogen as
 comparison model; Google may use free-tier prompts to improve its products, which the dataset's terms do not allow) and `HF_TOKEN` (Hugging Face read token, after accepting the
 [dataset's terms](https://huggingface.co/datasets/google/physical-engineerings-last-exam)).
 
