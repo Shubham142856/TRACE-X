@@ -85,8 +85,8 @@ BAD_TOOL_HINT = {
     "content": (
         "Your last reply was rejected: it could not be read, it called a tool"
         " that is not offered, or its arguments were not valid JSON. Call only the"
-        " tools you were given; ls, python and every other command run through the"
-        " bash tool. To give your answer, reply in plain text without calling a tool."
+        " tools you were given; Python code goes in the python tool, and ls and"
+        " every other command in the bash tool. To give your answer, reply in plain text without calling a tool."
     ),
 }
 CUT_KEEP = 1000
@@ -99,10 +99,10 @@ MAX_NUDGES = 3
 # most this often without a tool call in between, and this often in all.
 IDLE_SEND_BACKS = 3
 MAX_SEND_BACKS = 12
-SEND_BACK = """You are not done: these required files do not exist yet or are empty:
+SEND_BACK = """You are not done: these required files are missing or not filled in:
 {files}
 Do not describe next steps. Call a tool now: read the sources you still need, compute, and write every file complete. \
-Answer in text only once all of them exist."""
+Answer in text only once all of them are."""
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
 PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.1"))
@@ -261,6 +261,14 @@ BASH = tool(
     "bash",
     "Run a bash command (120 s limit) and return its exit code and output.",
     command="string",
+)
+# gpt-oss calls a tool named `python` whether or not there is one, with arguments
+# that are not JSON; once it is offered, the calls come as ordinary JSON.
+PYTHON = tool(
+    "python",
+    "Run a Python 3 script in the task container (120 s limit) and return its exit code and output. Each call is a"
+    " new process: print what you need and save files to disk.",
+    code="string",
 )
 READ = tool("read_file", "Read a text file.", path="string")
 WRITE = tool(
@@ -448,7 +456,7 @@ class Run:
         }
         for name, (_, t) in self.mcp.items()
     ]
-    if len(json.dumps(functions)) <= DIRECT_MCP_CHARS and len(functions) + 4 <= MAX_TOOLS:
+    if len(json.dumps(functions)) <= DIRECT_MCP_CHARS and len(functions) + 5 <= MAX_TOOLS:
       self.mcp_tools, self.mcp_prompt = functions, MCP_DIRECT
       return
     self.mcp_tools = MCP_TOOLS
@@ -479,7 +487,7 @@ class Run:
     return "\n\n".join(found)
 
   def tools(self, role):
-    base = [BASH, READ] if role != "worker" else [BASH, READ, WRITE, EVIDENCE]
+    base = [BASH, PYTHON, READ] if role != "worker" else [BASH, PYTHON, READ, WRITE, EVIDENCE]
     return base + self.mcp_tools
 
   async def run_tool(self, fn, role):
@@ -495,15 +503,16 @@ class Run:
       return f"error: the arguments are not a JSON object ({exc}); send the call again"
     session = self.session
     try:
-      if name == "bash":
-        result = await session.exec(args["command"])
+      if name in ("bash", "python"):
+        command = args["command"] if name == "bash" else f"python3 -c {shlex.quote(args['code'])}"
+        result = await session.exec(command)
         return clip(f"exit code {result['exit_code']}\n{result['output']}")
       if name == "read_file":
         data = await session.read_file(args["path"])
         if is_binary(data):
           return (
-              f"error: {args['path']} is a binary file ({len(data)} bytes), not text. Use bash instead,"
-              " e.g. python3 with openpyxl, python-docx or pypdf, or pdftotext, and print only what you need."
+              f"error: {args['path']} is a binary file ({len(data)} bytes), not text. Use python"
+              " instead, e.g. with openpyxl, python-docx or pypdf, or pdftotext in bash, and print only what you need."
           )
         return clip(data.decode("utf-8", "replace"))
       if name == "write_file" and role == "worker":
@@ -649,8 +658,8 @@ class Run:
       role: planner, worker, fixer or verifier.
       until: Seconds that must be left for later steps.
       final: Whether the answer is the task's final message.
-      missing: Optional async function returning the required files that do not
-        exist yet; while there are any, an answer sends the model back to work.
+      missing: Optional async function returning the required files that are
+        missing or not filled in; while there are any, an answer sends the model back to work.
 
     Returns:
       The model's answer.
@@ -716,7 +725,7 @@ class Run:
             return text
           idle, sent_back, nudges, head = idle + 1, sent_back + 1, 0, ""
           self.report["sent_back"] += 1
-          await session.log(f"{role} stopped with {len(files)} files missing; sent back to work")
+          await session.log(f"{role} stopped with {len(files)} files unfinished; sent back to work")
           messages.append({"role": "user", "content": SEND_BACK.format(files="\n".join(f"- {f}" for f in files))})
           continue
         nudges, head = nudges + 1, text
@@ -824,12 +833,104 @@ check() {
 '''
 
 
-async def deterministic_check(session, deliverables):
+# Finds deliverables (and files inside delivered zips) that are still one of the
+# task's blank templates, and zips that hold an older copy of a deliverable. Only
+# templates untouched since the run started count: one that was filled in place
+# and then copied out is finished work.
+TEMPLATE_CHECK = r'''
+import io, json, os, re, sys, time, zipfile
+
+paths, workdir, elapsed = json.loads(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+LIMIT = 20_000_000
+started = time.time() - elapsed
+
+
+def read(path):
+  with open(path, "rb") as f:
+    return f.read(LIMIT)
+
+
+def sheets(data):
+  """Returns {sheet: non-empty rows} of a workbook, or None when it is not one."""
+  try:
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
+    rows = lambda ws: [[(i, v) for i, v in enumerate(r) if v is not None] for r in ws.iter_rows(values_only=True)]
+    return {ws.title: [r for r in rows(ws) if r] for ws in wb.worksheets}
+  except Exception:
+    return None
+
+
+templates, seen = [], 0
+for root in sorted({os.path.dirname(os.path.dirname(p)) for p in paths} | {workdir}):
+  if not root.strip("/"):
+    continue
+  for folder, _, names in os.walk(root):
+    seen += len(names)
+    if seen > 50_000:
+      break
+    for name in names:
+      path = os.path.join(folder, name)
+      if not re.search("template|blank", os.path.relpath(path, root), re.I) or path in paths:
+        continue
+      try:
+        info = os.stat(path)
+        data = read(path) if os.path.isfile(path) and info.st_size < LIMIT and info.st_mtime < started else b""
+      except OSError:
+        continue
+      if data:
+        templates.append((name, data, sheets(data) if name.lower().endswith((".xlsx", ".xlsm")) else None))
+
+
+def problem(name, data):
+  new = None
+  for template, blank, old in templates:
+    if data == blank:
+      return f"still the blank template {template}"
+    if old and name.lower().endswith((".xlsx", ".xlsm")):
+      new = sheets(data) if new is None else new
+      if new == old:
+        return f"still the blank template {template}"
+      empty = [s for s, rows in (new or {}).items() if len(rows) == 1 and rows == old.get(s)]
+      if empty:
+        return f"no data in {', '.join(empty)}: only the header row of {template}"
+
+
+def zip_problem(path):
+  delivered = {os.path.basename(p): p for p in paths if p != path and os.path.isfile(p)}
+  with zipfile.ZipFile(path) as z:
+    for member in z.infolist():
+      if member.is_dir() or member.file_size >= LIMIT:
+        continue
+      base, data = os.path.basename(member.filename), z.read(member)
+      inside = problem(base, data)
+      if inside:
+        return f"{member.filename} in it is not filled in ({inside}); fill it in and zip again"
+      if base in delivered and data != read(delivered[base]):
+        return f"{member.filename} in it is not the current {delivered[base]}; zip again"
+
+
+for path in paths:
+  try:
+    if not os.path.isfile(path) or os.path.getsize(path) >= LIMIT:
+      continue
+    found = problem(path, read(path))
+    if not found and path.lower().endswith(".zip"):
+      found = zip_problem(path)
+  except (OSError, RuntimeError, zipfile.BadZipFile):  # unreadable or encrypted
+    continue
+  if found:
+    print(f"FAIL|{path}|incomplete|{found}")
+'''
+
+
+async def deterministic_check(session, deliverables, elapsed=0):
   """Checks every deliverable in the task container without model calls.
 
   Args:
     session: The task session.
     deliverables: List of {"path", "format"} dictionaries.
+    elapsed: Seconds since the run started.
 
   Returns:
     A list of issue dictionaries (empty when all deliverables pass).
@@ -840,6 +941,11 @@ async def deterministic_check(session, deliverables):
       f"check {shlex.quote(d['path'])} {shlex.quote('dir' if d['format'].lower() in ('dir', 'directory', 'folder') else d['format'])}"
       for d in deliverables
   ]
+  paths = json.dumps([d["path"] for d in deliverables])
+  lines.append(
+      f"timeout 40 python3 -c {shlex.quote(TEMPLATE_CHECK)} {shlex.quote(paths)}"
+      f" {shlex.quote(session.workdir)} {elapsed:.0f} 2>/dev/null || true"
+  )
   try:
     result = await session.exec("\n".join(lines), timeout_sec=60)
   except taskbridge.TaskError as exc:
@@ -988,9 +1094,15 @@ async def carry_out(session, run):
   await session.log(f"plan: {plan[:1000]}")
   await session.log(f"manifest: {json.dumps(deliverables)[:2000]}")
 
+  def check():
+    return deterministic_check(session, deliverables, time.monotonic() - run.started)
+
   async def missing():
-    issues = await deterministic_check(session, deliverables)
-    return [i["deliverable"] for i in issues if i["root_cause"] == "missing_deliverable"]
+    return [
+        f"{i['deliverable']}: {i['problem']}"
+        for i in await check()
+        if i["root_cause"] in ("missing_deliverable", "incomplete")
+    ]
 
   unfinished = missing if VERIFY else None
   work = run.conversation(WORKER, f"{task}\n\n## Plan\n{plan}")
@@ -1002,7 +1114,7 @@ async def carry_out(session, run):
   verdict_issues = []
   if VERIFY:
     for round_no in range(MAX_FIX_ROUNDS + 1):
-      checker = await stage(f"check{round_no}", deterministic_check(session, deliverables))
+      checker = await stage(f"check{round_no}", check())
       run.report["checker"].append([f"{i['deliverable']}: {i['problem']}" for i in checker])
       issues = list(checker)
       left_calls = run.calls_left()
@@ -1011,7 +1123,7 @@ async def carry_out(session, run):
         review = (
             f"## Task\n{task}\n\n## Plan\n{plan}\n\n## Evidence ledger\n{ledger_text(run.ledger)}"
             f"\n\n## Automatic file check\n"
-            + ("\n".join(f"- {i['deliverable']}: {i['problem']}" for i in checker) or "- every listed deliverable exists and opens")
+            + ("\n".join(f"- {i['deliverable']}: {i['problem']}" for i in checker) or "- every listed deliverable exists, opens and is not a blank template")
             + f"\n\n## The engineer's summary\n{summary}"
         )
         if REVIEW_CHARS:

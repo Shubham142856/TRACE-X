@@ -15,11 +15,11 @@ It is built on the PLE `plan-verify` starter (Apache-2.0, Google LLC), with MCP 
 task ──> Planner (read-only) ──> plan + JSON deliverable manifest + hard constraints
               │
               v
-         Worker (bash, read/write, task MCP tools, record_evidence)
+         Worker (bash, python, read/write, task MCP tools, record_evidence)
               │   writes a full first draft early, logs every key number in the evidence ledger
               v
      ┌──> Deterministic checker (no model calls): every deliverable exists, is non-empty,
-     │         opens as its format (PDF, Office zip, JSON, IFC, DXF...)
+     │         opens as its format (PDF, Office zip, JSON, IFC, DXF...), and is not a blank template
      │        │
      │        v
      │   Fresh-context verifier: sees only task, plan, ledger, checker report, summary;
@@ -84,7 +84,7 @@ re-score `artifacts/` with the official judge.
 ## Tests
 
 ```bash
-uv run --with pytest --with openai==3.26.1 --with websockets==15.0.1 python -m pytest -q tests
+uv run --with pytest --with openpyxl --with openai==3.26.1 --with websockets==15.0.1 python -m pytest -q tests
 ```
 
 ## License

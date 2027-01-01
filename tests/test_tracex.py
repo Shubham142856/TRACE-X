@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import zipfile
 
 import httpx2 as httpx  # the HTTP library of the pinned openai version
 import openai
@@ -21,6 +22,8 @@ import harness as serve  # noqa: E402
 
 class LocalSession:
   """Runs checker commands on this machine instead of a task container."""
+
+  workdir = "/"
 
   async def exec(self, command, timeout_sec=120):
     p = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=timeout_sec)
@@ -306,7 +309,7 @@ def test_reply_the_provider_cannot_parse_is_retried_with_a_hint(monkeypatch, err
   run = serve.Run(FakeSession())
   assert serve.parse_verdict(asyncio.run(run.agent(history(1), "verifier", 0))) == []
   hint = model.seen[1][-1]["content"]
-  assert "plain text" in hint and "bash" in hint
+  assert "plain text" in hint and "bash" in hint and "python tool" in hint
 
 
 def test_other_bad_requests_still_fail(monkeypatch):
@@ -486,3 +489,127 @@ def test_manifest_adds_output_files_named_in_the_task():
   task = "Read `/w/input/brief.md` first; write your deliverable to `/w/output/submission.zip`. Save /w/output/calc.pdf too."
   d, _ = serve.parse_manifest(plan, task)
   assert d == [{"path": "/w/output/calc.pdf", "format": "pdf"}, {"path": "/w/output/submission.zip", "format": "zip"}]
+
+
+# ---------------------------------------------------------------- python tool
+
+
+def test_python_tool_runs_code_for_every_role(tmp_path):
+  run = serve.Run(DiskSession(tmp_path))
+  code = "import os\nfor word in ('it\\'s', \"$HOME\", '`x`'):\n  print(word)\nopen(%r, 'w').write('made')" % str(tmp_path / "a.txt")
+  for role in ("planner", "worker", "verifier"):
+    assert "python" in [t["function"]["name"] for t in run.tools(role)]
+    out = asyncio.run(run.run_tool({"name": "python", "arguments": json.dumps({"code": code})}, role))
+    assert out == "exit code 0\nit's\n$HOME\n`x`\n"
+  assert (tmp_path / "a.txt").read_text() == "made"
+
+
+def test_python_tool_returns_the_traceback(tmp_path):
+  out = asyncio.run(serve.Run(DiskSession(tmp_path)).run_tool({"name": "python", "arguments": '{"code": "1/0"}'}, "worker"))
+  assert out.startswith("exit code 1\n") and "ZeroDivisionError" in out
+
+
+# ---------------------------------------------------------------- blank templates
+
+HEADERS = {"Zones": ["id", "plf"], "Cost": ["item", "usd"]}
+
+
+def workbook(path, rows=None):
+  """Writes a workbook with HEADERS and the given rows per sheet."""
+  openpyxl = pytest.importorskip("openpyxl")
+  path.parent.mkdir(parents=True, exist_ok=True)
+  wb = openpyxl.Workbook()
+  wb.remove(wb.active)
+  for name, header in HEADERS.items():
+    ws = wb.create_sheet(name)
+    for row in [header] + (rows or {}).get(name, []):
+      ws.append(row)
+  wb.save(path)
+  return path
+
+
+FILLED = {"Zones": [["Z1", 410]], "Cost": [["deck", 9000]]}
+
+
+def template_issues(tmp_path, *names, **kwargs):
+  """Checks files in tmp_path/output; returns {file name: problem}."""
+  session = DiskSession(tmp_path)
+  files = [{"path": str(tmp_path / "output" / n), "format": n.rsplit(".", 1)[-1]} for n in names]
+  issues = asyncio.run(serve.deterministic_check(session, files, **kwargs))
+  assert all(i["root_cause"] == "incomplete" and i["severity"] == "hard" for i in issues)
+  return {os.path.basename(i["deliverable"]): i["problem"] for i in issues}
+
+
+def old(path):
+  """Dates a file back to before the run, like the task's own files."""
+  os.utime(path, (1_700_000_000, 1_700_000_000))
+  return path
+
+
+def test_checker_flags_copied_and_resaved_templates(tmp_path):
+  blank = old(workbook(tmp_path / "templates" / "schedule_template.xlsx"))
+  drawing = tmp_path / "templates" / "plan_template.dxf"
+  drawing.write_text("0\nSECTION\n0\nEOF\n")
+  old(drawing)
+  out = tmp_path / "output"
+  out.mkdir()
+  (out / "copy.xlsx").write_bytes(blank.read_bytes())
+  workbook(out / "resaved.xlsx")
+  workbook(out / "partly.xlsx", {"Zones": FILLED["Zones"]})
+  workbook(out / "done.xlsx", FILLED)
+  (out / "plan.dxf").write_bytes(drawing.read_bytes())
+  (tmp_path / "a_template.xlsx").symlink_to(tmp_path / "gone")  # unreadable files do not stop the check
+  found = template_issues(tmp_path, "copy.xlsx", "resaved.xlsx", "partly.xlsx", "done.xlsx", "plan.dxf")
+  assert set(found) == {"copy.xlsx", "resaved.xlsx", "partly.xlsx", "plan.dxf"}
+  assert "schedule_template.xlsx" in found["copy.xlsx"] and "schedule_template.xlsx" in found["resaved.xlsx"]
+  assert "Cost" in found["partly.xlsx"] and "Zones" not in found["partly.xlsx"]
+
+
+def test_checker_looks_inside_a_zip(tmp_path):
+  blank = old(workbook(tmp_path / "templates" / "schedule_template.xlsx"))
+  out = tmp_path / "output"
+  workbook(out / "schedule.xlsx", FILLED)
+  (out / "notes.md").write_text("final")
+
+  def pack(name, schedule, notes):
+    with zipfile.ZipFile(out / name, "w") as z:
+      z.writestr("schedule.xlsx", schedule)
+      z.writestr("notes.md", notes)
+
+  pack("blank.zip", blank.read_bytes(), "final")
+  pack("stale.zip", (out / "schedule.xlsx").read_bytes(), "draft")
+  pack("good.zip", (out / "schedule.xlsx").read_bytes(), "final")
+  found = template_issues(tmp_path, "schedule.xlsx", "notes.md", "blank.zip", "stale.zip", "good.zip")
+  assert set(found) == {"blank.zip", "stale.zip"}
+  assert "schedule.xlsx" in found["blank.zip"] and "template" in found["blank.zip"]
+  assert "notes.md" in found["stale.zip"]
+
+
+def test_checker_accepts_templates_filled_in_place_and_copied_inputs(tmp_path):
+  out = tmp_path / "output"
+  filled = workbook(tmp_path / "templates" / "schedule_template.xlsx", FILLED)  # edited during the run
+  drawing = tmp_path / "project" / "site.dxf"
+  drawing.parent.mkdir()
+  drawing.write_text("0\nSECTION\n0\nEOF\n")
+  old(drawing)
+  out.mkdir()
+  (out / "schedule.xlsx").write_bytes(filled.read_bytes())
+  (out / "site.dxf").write_bytes(drawing.read_bytes())
+  assert template_issues(tmp_path, "schedule.xlsx", "site.dxf", elapsed=60) == {}
+
+
+def test_worker_that_leaves_a_blank_template_is_sent_back(monkeypatch, tmp_path):
+  blank = tmp_path / "templates" / "memo_template.md"
+  blank.parent.mkdir()
+  blank.write_text("# Memo\n")
+  old(blank)
+  session = DiskSession(tmp_path / "output")
+  (tmp_path / "output").mkdir()
+  final, seen, report = script(monkeypatch, session, [
+      reply(tool=("c1", "bash", {"command": f"cp {blank} {session.target}"})),
+      reply("All files are in place."),
+      reply(tool=("c2", "write_file", {"path": session.target, "content": "# Memo\n12.5 kip"})),
+      reply("Wrote the memo."),
+  ])
+  assert final == "Wrote the memo." and report["sent_back"] == 1 and report["fix_rounds"] == 0
+  assert session.target in seen[2][-1]["content"] and "memo_template.md" in seen[2][-1]["content"]
