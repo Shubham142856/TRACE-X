@@ -65,7 +65,8 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 ## Running the dev set
 
 Needs Linux with Docker, about 16 GB RAM and 60 GB disk. Set your keys as environment variables yourself, one per
-provider: `GROQ_API_KEY` (Groq, gpt-oss-120b), `GEMINI_API_KEY` (Google AI Studio, Gemini 4 Hydrogen as judge and
+provider: `GROQ_API_KEY` (Groq, gpt-oss-120b) or `OPENROUTER_API_KEY` (OpenRouter, the same model without a daily
+cap; used when both are set), `GEMINI_API_KEY` (Google AI Studio, Gemini 4 Hydrogen as judge and
 comparison model) and `HF_TOKEN` (Hugging Face read token, after accepting the
 [dataset's terms](https://huggingface.co/datasets/google/physical-engineerings-last-exam)).
 

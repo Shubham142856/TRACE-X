@@ -3,6 +3,8 @@
 #
 # You set your keys yourself as environment variables (never commit them), one per provider:
 #   GROQ_API_KEY    Groq key: serves gpt-oss-120b, the entry's dev model (free tier: about 100 calls a day)
+#   OPENROUTER_API_KEY  OpenRouter key: serves gpt-oss-120b instead of Groq when set (pay as you go, no daily cap).
+#                   In a cloud session whose network proxy holds the key, set it to any placeholder.
 #   GEMINI_API_KEY  Google AI Studio key: Gemini 4 Hydrogen, the judge and the second model for comparison
 #   HF_TOKEN        Hugging Face read token, after accepting the dataset's terms on its page
 #
@@ -16,7 +18,13 @@ MODE=${1:-check}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WORK:-$HOME/ple-work}
 PLE_COMMIT=${PLE_COMMIT:-40357c967e22240509792623c54ffd4a61e044d3}
-: "${GROQ_API_KEY:?set GROQ_API_KEY (Groq key) in your environment}"
+# One proxy port per provider, so a live proxy never serves the other provider's run.
+if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+  PROXY_CONFIG=openrouter_proxy.yaml PORT=4001
+else
+  : "${GROQ_API_KEY:?set GROQ_API_KEY (Groq key) or OPENROUTER_API_KEY in your environment}"
+  PROXY_CONFIG=aistudio_proxy.yaml PORT=4000
+fi
 mkdir -p "$WORK"
 
 command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH="$HOME/.local/bin:$PATH"; }
@@ -27,17 +35,19 @@ if [ ! -d "$WORK/ple" ]; then
 fi
 command -v harbor >/dev/null || uv tool install harbor==0.20.0 --with websockets
 
-# Local model proxy on :4000 (plain http, reachable from Docker containers)
-export MODEL_PROXY_KEY=${MODEL_PROXY_KEY:-$(openssl rand -hex 24)}
-if ! curl -s -o /dev/null "http://127.0.0.1:4000/health/liveliness"; then
+# Local model proxy (plain http, reachable from Docker containers). Its key is kept, because a later
+# run reuses a proxy that is still up.
+[ -s "$WORK/proxy.key" ] || (umask 077; openssl rand -hex 24 > "$WORK/proxy.key")
+export MODEL_PROXY_KEY=${MODEL_PROXY_KEY:-$(cat "$WORK/proxy.key")}
+if ! curl -s -o /dev/null "http://127.0.0.1:$PORT/health/liveliness"; then
   uv run --no-project --python 3.11 --with 'litellm[proxy]==1.90.0' litellm \
-    --config "$ROOT/dev/aistudio_proxy.yaml" --host 0.0.0.0 --port 4000 > "$WORK/proxy.log" 2>&1 &
-  for _ in $(seq 60); do curl -s -o /dev/null "http://127.0.0.1:4000/health/liveliness" && break; sleep 2; done
+    --config "$ROOT/dev/$PROXY_CONFIG" --host 0.0.0.0 --port "$PORT" > "$WORK/proxy-$PORT.log" 2>&1 &
+  for _ in $(seq 60); do curl -s -o /dev/null "http://127.0.0.1:$PORT/health/liveliness" && break; sleep 2; done
 fi
 ENV_FILE="$WORK/local.env"
 umask 077
 {
-  echo "MODEL_PROXY_URL=http://localhost:4000"
+  echo "MODEL_PROXY_URL=http://localhost:$PORT"
   echo "MODEL_PROXY_KEY=$MODEL_PROXY_KEY"
   echo "JUDGE_MODEL=${JUDGE_MODEL:-gemini-4-hydrogen}"
   [ -n "${HF_TOKEN:-}" ] && echo "HF_TOKEN=$HF_TOKEN"
