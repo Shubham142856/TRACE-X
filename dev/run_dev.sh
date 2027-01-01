@@ -10,6 +10,7 @@
 #
 #   dev/run_dev.sh check                       # build + model + smoke + MCP check (kit check)
 #   TASKS=a,b dev/run_dev.sh run               # run dev tasks on gpt-oss-120b and export artifacts/
+#   TASKS=a dev/run_dev.sh lean                # same harness with dev/lean.env, for Groq's free tier (not exported)
 #   TASKS=a dev/run_dev.sh gemini              # same harness on Gemini 4 Hydrogen (comparison, not exported)
 #   TASKS=a,b dev/run_dev.sh baseline          # gpt-oss-120b with TRACE-X's check/verify/fix off (ablation)
 #   dev/run_dev.sh artifacts                   # validate artifacts/ (kit artifacts)
@@ -53,21 +54,36 @@ umask 077
   [ -n "${HF_TOKEN:-}" ] && echo "HF_TOKEN=$HF_TOKEN"
 } > "$ENV_FILE"
 
+# Sets KEY=VALUE pairs in a submission.yaml that already lists those keys.
+apply_settings() {
+  local file=$1 pair; shift
+  for pair in "$@"; do
+    grep -q "^  ${pair%%=*}: " "$file" || { echo "$file has no setting ${pair%%=*}" >&2; exit 1; }
+    sed -i "s/^  ${pair%%=*}: .*/  ${pair%%=*}: \"${pair#*=}\"/" "$file"
+  done
+}
+
 cd "$WORK/ple"
 TASK_ARGS=()
 [ -n "${TASKS:-}" ] && TASK_ARGS=(--tasks "$TASKS")
 case "$MODE" in
   check) uv run python -m kit check "$ROOT" --env-file "$ENV_FILE" ;;
   run) uv run python eval/run.py "$ROOT" --env-file "$ENV_FILE" --trials 1 "${TASK_ARGS[@]}" ;;
-  baseline|gemini)
+  baseline|gemini|lean)
     VAR="$WORK/trace-x-$MODE"
-    rm -rf -- "$WORK/trace-x-baseline" "$WORK/trace-x-gemini"
+    rm -rf -- "$WORK/trace-x-baseline" "$WORK/trace-x-gemini" "$WORK/trace-x-lean"
     git clone -q "$ROOT" "$VAR"
     if [ "$MODE" = baseline ]; then
       sed -i 's/^name: trace-x$/name: trace-x-baseline/; s/^env:$/env:\n  TRACEX_VERIFY: "0"/' "$VAR/submission.yaml"
     else
-      # Gemini 4 Hydrogen's free tier allows about 20 calls a day, so this variant runs a tighter budget.
-      sed -i 's#^name: trace-x$#name: trace-x-gemini#; s#^model_api: .*#model_api: google-cloud/gemini-4-hydrogen#; s/MAX_CALLS: "70"/MAX_CALLS: "14"/; s/PLAN_MAX_CALLS: "6"/PLAN_MAX_CALLS: "2"/; s/VERIFY_MAX_CALLS: "5"/VERIFY_MAX_CALLS: "2"/; s/FIX_MAX_CALLS: "8"/FIX_MAX_CALLS: "2"/; s/MIN_CALL_INTERVAL_SEC: "7"/MIN_CALL_INTERVAL_SEC: "13"/; s/RESULT_CHARS: "8000"/RESULT_CHARS: "20000"/; s/PLAN_CHARS: "5000"/PLAN_CHARS: "0"/; s/REVIEW_CHARS: "16000"/REVIEW_CHARS: "60000"/' "$VAR/submission.yaml"
+      apply_settings "$VAR/submission.yaml" $(grep -v '^#' "$ROOT/dev/lean.env")
+      sed -i "s/^name: trace-x$/name: trace-x-$MODE/" "$VAR/submission.yaml"
+      if [ "$MODE" = gemini ]; then
+        # Gemini 4 Hydrogen's free tier allows about 20 calls a day, so this variant runs a tighter budget.
+        sed -i 's#^model_api: .*#model_api: google-cloud/gemini-4-hydrogen#' "$VAR/submission.yaml"
+        apply_settings "$VAR/submission.yaml" MAX_CALLS=14 PLAN_MAX_CALLS=2 VERIFY_MAX_CALLS=2 FIX_MAX_CALLS=2 \
+          MIN_CALL_INTERVAL_SEC=13 RESULT_CHARS=20000 PLAN_CHARS=0 REVIEW_CHARS=60000
+      fi
     fi
     git -C "$VAR" -c user.name=trace-x -c user.email=trace-x@localhost commit -qam "$MODE variant"
     mkdir -p "$ROOT/runs"

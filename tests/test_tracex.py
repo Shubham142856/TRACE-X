@@ -374,14 +374,18 @@ def test_plan_is_untouched_without_a_cap(monkeypatch):
   assert BIG_PLAN in model.seen[1][1]["content"] and "characters" not in model.seen[0][0]["content"]
 
 
-def submission_env():
-  text = open(os.path.join(os.path.dirname(serve.__file__), "submission.yaml")).read()
-  return {k: int(v) for k, v in re.findall(r'^  ([A-Z_]+): "(\d+)"', text, re.M)}
+def lean_env():
+  """submission.yaml's settings with dev/lean.env on top, as `dev/run_dev.sh lean` runs them."""
+  root = os.path.dirname(serve.__file__)
+  env = dict(re.findall(r'^  ([A-Z_]+): "(\d+)"', open(os.path.join(root, "submission.yaml")).read(), re.M))
+  lean = dict(re.findall(r"^([A-Z_]+)=(\d+)$", open(os.path.join(root, "dev", "lean.env")).read(), re.M))
+  assert lean and set(lean) <= set(env)  # the script can only change settings submission.yaml lists
+  return {k: int(v) for k, v in {**env, **lean}.items()}
 
 
-def test_submission_settings_fit_a_whole_task_under_8000_tokens_per_minute(monkeypatch):
-  """Plan, work, verify and fix with the shipped caps, long plans and long tool output."""
-  env = submission_env()
+def test_lean_settings_fit_a_whole_task_under_8000_tokens_per_minute(monkeypatch):
+  """Plan, work, verify and fix with the lean caps, long plans and long tool output."""
+  env = lean_env()
   for name in ("PLAN_CHARS", "REVIEW_CHARS", "MAX_CALLS", "PLAN_MAX_CALLS", "VERIFY_MAX_CALLS", "FIX_MAX_CALLS", "MAX_FIX_ROUNDS"):
     monkeypatch.setattr(serve, name, env[name])
   monkeypatch.setattr(serve.clip, "__defaults__", (env["RESULT_CHARS"],))

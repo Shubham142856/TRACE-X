@@ -1,7 +1,6 @@
 # TRACE-X: self-correcting engineering agent harness for Physical-Engineering's Last Exam.
 # Built on the PLE plan-verify starter (Apache-2.0, Google LLC).
-# Dev runs use Groq's free tier for gpt-oss-120b, so the env below caps calls and paces requests
-# (lean mode); README.md lists every setting.
+# README.md lists every setting; dev/lean.env holds the tighter caps for free-tier dev runs.
 name: trace-x
 model_api: google-cloud/gpt-oss-120b
 install: >-
@@ -10,14 +9,14 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "medium"
-  MAX_OUTPUT_TOKENS: "8000"
-  MAX_CALLS: "70"
-  PLAN_MAX_CALLS: "6"
-  VERIFY_MAX_CALLS: "5"
-  FIX_MAX_CALLS: "8"
-  MAX_FIX_ROUNDS: "1"
-  MIN_CALL_INTERVAL_SEC: "7"
-  RESULT_CHARS: "8000"
-  PLAN_CHARS: "5000"
-  REVIEW_CHARS: "16000"
+  MAX_OUTPUT_TOKENS: "16000"
+  MAX_CALLS: "150"
+  PLAN_MAX_CALLS: "15"
+  VERIFY_MAX_CALLS: "20"
+  FIX_MAX_CALLS: "30"
+  MAX_FIX_ROUNDS: "2"
+  MIN_CALL_INTERVAL_SEC: "0"
+  RESULT_CHARS: "20000"
+  PLAN_CHARS: "0"
+  REVIEW_CHARS: "0"
   TOKEN_BUDGET: "70000000"

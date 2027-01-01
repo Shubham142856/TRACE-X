@@ -45,7 +45,8 @@ Root-cause labels: `missing_deliverable`, `wrong_path_or_format`, `misread_input
 | `serve.py` | Entry point that starts the WebSocket server |
 | `harness.py` | The harness: roles, tools, MCP, ledger, checker, verifier, recovery, governor |
 | `taskbridge.py` | PLE serve protocol (unchanged from the PLE samples) |
-| `submission.yaml` | Model (`google-cloud/gpt-oss-120b`), install and serve commands, lean-mode settings for free-tier dev runs |
+| `submission.yaml` | Model (`google-cloud/gpt-oss-120b`), install and serve commands, run settings |
+| `dev/lean.env` | Tighter caps for dev runs on Groq's free tier |
 | `dev/run_dev.sh` | Runs the kit check, dev tasks, the ablation baseline and the artifact check |
 | `dev/aistudio_proxy.yaml` | Local-only LiteLLM proxy: `gpt-oss-120b` from a Groq key, `gemini-4-hydrogen` from a Google AI Studio key |
 | `tests/` | Offline tests of the checker, manifest, verdict parsing and recovery prompt |
@@ -73,13 +74,14 @@ comparison model) and `HF_TOKEN` (Hugging Face read token, after accepting the
 ```bash
 dev/run_dev.sh check                          # kit check: build, model, smoke, MCP
 TASKS=wind-diaphragm-shear dev/run_dev.sh run      # one task on gpt-oss-120b, writes artifacts/
+TASKS=wind-diaphragm-shear dev/run_dev.sh lean     # same task within Groq's free tier, not exported
 TASKS=wind-diaphragm-shear dev/run_dev.sh gemini   # same task on Gemini 4 Hydrogen (comparison)
 TASKS=... dev/run_dev.sh baseline                  # same tasks with TRACE-X layers off
 dev/run_dev.sh artifacts                      # kit artifacts
 ```
 
-Dev runs use gpt-oss-120b on Groq's free tier (about 100 calls a day, so about one task a day) and Gemini 4
-Hydrogen on Google AI Studio's free tier as the local judge and second model. One key per provider. Organizers
+Dev runs use gpt-oss-120b on OpenRouter, or on Groq, whose free tier (100 calls and 200,000 tokens a day) needs
+the `lean` mode and allows about one task a day. Gemini 4 Hydrogen runs on Google AI Studio's free tier as the local judge and second model. One key per provider. Organizers
 re-score `artifacts/` with the official judge.
 
 ## Tests
