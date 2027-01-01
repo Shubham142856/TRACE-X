@@ -494,7 +494,9 @@ class Run:
     """Executes one tool call and returns its output text."""
     name = fn["name"]
     try:
-      args = json.loads(fn["arguments"] or "{}")
+      raw = fn["arguments"] or "{}"
+      # gpt-oss sometimes sends the python tool bare code instead of JSON.
+      args = {"code": raw} if name == "python" and not raw.lstrip().startswith("{") else json.loads(raw)
       if not isinstance(args, dict):
         raise TypeError("not a JSON object")
       fn["arguments"] = json.dumps(args, allow_nan=False)
@@ -755,6 +757,8 @@ class Run:
 PATH_RE = re.compile(r"(?<![\w.])(/(?:[\w.@+-]+/)*[\w.@+-]+\.[A-Za-z0-9]{1,6})(?![\w/])")
 
 
+# A plan may name files inside an archive: out.zip!a.pdf, out.zip/a.pdf, out.zip::a.pdf.
+ZIP_MEMBER = re.compile(r"(.+?\.zip)(?:!/?|::|/)(.+)", re.I)
 OUTPUT_VERB = re.compile(r"\b(write|save|submit|deliver|create|produce|export)\b", re.I)
 
 
@@ -770,9 +774,10 @@ def parse_manifest(plan, instruction):
     instruction: The task instruction.
 
   Returns:
-    A tuple (deliverables, hard_constraints).
+    A tuple (deliverables, hard_constraints). A file named inside a zip becomes
+    a "members" entry of that zip.
   """
-  deliverables, constraints = [], []
+  deliverables, constraints, archives = [], [], {}
   for block in reversed(re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", plan or "", re.S)):
     try:
       data = json.loads(block)
@@ -780,8 +785,15 @@ def parse_manifest(plan, instruction):
       continue
     if isinstance(data, dict) and isinstance(data.get("deliverables"), list):
       for d in data["deliverables"]:
-        if isinstance(d, dict) and isinstance(d.get("path"), str) and d["path"].startswith("/"):
-          deliverables.append({"path": d["path"], "format": str(d.get("format") or "")})
+        if not (isinstance(d, dict) and isinstance(d.get("path"), str) and d["path"].startswith("/")):
+          continue
+        inside = ZIP_MEMBER.fullmatch(d["path"])
+        path = inside[1] if inside else d["path"]
+        if path not in archives:
+          archives[path] = {"path": path, "format": "zip" if inside else str(d.get("format") or "")}
+          deliverables.append(archives[path])
+        if inside:
+          archives[path].setdefault("members", []).append(inside[2])
       constraints = [str(c) for c in data.get("hard_constraints") or [] if c][:20]
       break
   if not deliverables:
@@ -840,6 +852,7 @@ check() {
 TEMPLATE_CHECK = r'''
 import io, json, os, re, sys, time, zipfile
 
+# {deliverable: names a zip must hold}
 paths, workdir, elapsed = json.loads(sys.argv[1]), sys.argv[2], float(sys.argv[3])
 LIMIT = 20_000_000
 started = time.time() - elapsed
@@ -899,6 +912,10 @@ def problem(name, data):
 def zip_problem(path):
   delivered = {os.path.basename(p): p for p in paths if p != path and os.path.isfile(p)}
   with zipfile.ZipFile(path) as z:
+    held = {os.path.basename(i.filename) for i in z.infolist() if i.file_size}
+    absent = [m for m in paths[path] if os.path.basename(m) not in held]
+    if absent:
+      return f"{', '.join(absent)} missing from it or empty"
     for member in z.infolist():
       if member.is_dir() or member.file_size >= LIMIT:
         continue
@@ -941,7 +958,7 @@ async def deterministic_check(session, deliverables, elapsed=0):
       f"check {shlex.quote(d['path'])} {shlex.quote('dir' if d['format'].lower() in ('dir', 'directory', 'folder') else d['format'])}"
       for d in deliverables
   ]
-  paths = json.dumps([d["path"] for d in deliverables])
+  paths = json.dumps({d["path"]: d.get("members", []) for d in deliverables})
   lines.append(
       f"timeout 40 python3 -c {shlex.quote(TEMPLATE_CHECK)} {shlex.quote(paths)}"
       f" {shlex.quote(session.workdir)} {elapsed:.0f} 2>/dev/null || true"

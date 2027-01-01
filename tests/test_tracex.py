@@ -508,6 +508,14 @@ def test_python_tool_runs_code_for_every_role(tmp_path):
   assert (tmp_path / "a.txt").read_text() == "made"
 
 
+def test_python_tool_accepts_raw_code_as_arguments(tmp_path):
+  call = {"name": "python", "arguments": "import math\nprint(math.floor(2.5))"}
+  assert asyncio.run(serve.Run(DiskSession(tmp_path)).run_tool(call, "worker")) == "exit code 0\n2\n"
+  assert json.loads(call["arguments"])["code"].startswith("import math")  # the history stays valid JSON
+  broken = {"name": "python", "arguments": '{"code": "print(1)'}
+  assert "not a JSON object" in asyncio.run(serve.Run(DiskSession(tmp_path)).run_tool(broken, "worker"))
+
+
 def test_python_tool_returns_the_traceback(tmp_path):
   out = asyncio.run(serve.Run(DiskSession(tmp_path)).run_tool({"name": "python", "arguments": '{"code": "1/0"}'}, "worker"))
   assert out.startswith("exit code 1\n") and "ZeroDivisionError" in out
@@ -587,6 +595,26 @@ def test_checker_looks_inside_a_zip(tmp_path):
   assert set(found) == {"blank.zip", "stale.zip"}
   assert "schedule.xlsx" in found["blank.zip"] and "template" in found["blank.zip"]
   assert "notes.md" in found["stale.zip"]
+
+
+@pytest.mark.parametrize("sep", ["!", "!/", "/", "::"])
+def test_files_named_inside_a_zip_are_checked_in_the_zip(tmp_path, sep):
+  archive = tmp_path / "output" / "pack.zip"
+  archive.parent.mkdir()
+  entries = [{"path": f"{archive}{sep}{n}", "format": n[-3:]} for n in ("a.pdf", "b.dxf")]
+  plan = "```json\n" + json.dumps({"deliverables": entries}) + "\n```"
+  deliverables, _ = serve.parse_manifest(plan, f"Write `{archive}`.")
+  assert [d["path"] for d in deliverables] == [str(archive)]
+
+  def check(*names):
+    with zipfile.ZipFile(archive, "w") as z:
+      for n in names:
+        z.writestr(f"pack/{n}", "x")
+    return asyncio.run(serve.deterministic_check(DiskSession(tmp_path), deliverables))
+
+  assert check("a.pdf", "b.dxf") == []
+  [issue] = check("a.pdf")
+  assert issue["deliverable"] == str(archive) and "b.dxf" in issue["problem"] and "a.pdf" not in issue["problem"]
 
 
 def test_checker_accepts_templates_filled_in_place_and_copied_inputs(tmp_path):
