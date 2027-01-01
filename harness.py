@@ -103,6 +103,40 @@ SEND_BACK = """You are not done: these required files are missing or not filled 
 {files}
 Do not describe next steps. Call a tool now: read the sources you still need, compute, and write every file complete. \
 Answer in text only once all of them are."""
+# The files supplied with the task: which count as documents, and which commands
+# read a file rather than list it.
+DOCUMENT = re.compile(r"\.(pdf|docx?|xls[xm]?|csv|tsv|pptx?|dxf|ifc|txt|md|rtf|html?|xml|eml|msg|ply)$", re.I)
+TEMPLATE = re.compile(r"template|blank", re.I)
+READS = re.compile(
+    r"\b(cat|head|tail|less|more|grep|rg|sed|awk|strings|pdftotext|pdftoppm|unzip|jq|open|fitz|pymupdf|pypdf|pdfplumber"
+    r"|load_workbook|read_\w+|readfile|Document|Presentation|read|parse)\b",
+    re.I,
+)
+LISTING = re.compile(r"\b(ls|find|tree)\b(?![^;&\n]*(xargs|-exec))[^;&\n]*")
+# A script that writes a file may only cite a document, so its text proves no reading.
+WRITES = re.compile(
+    r"\.(save|write|writestr|write_text|writelines|to_excel|to_csv|saveas|build)\(|\.dump\(|[\"'][wax]b?\+?[\"']\s*\)"
+    r"|\bcat\s*>|\btee\b|<<-?\s*['\"]?\w+['\"]?\s*>|>\s*\S+\s*<<"
+)
+MANY_FILES = re.compile(r"[*?]|\b(glob|walk|iterdir|listdir|find|xargs)\b")
+FILE_LIST_CHARS = 6000
+SOURCES = """
+
+## Files supplied with the task
+{files}
+
+Open every file that could govern before you compute; a name alone does not show which revision or study applies. \
+Take each input from a file and cite it. Never put a placeholder, example or invented value in a deliverable: derive \
+what the files do not give, and say how."""
+NONE_OPENED = """You have not opened any of the files supplied with the task, so your numbers have no source. Open them \
+now (pdftotext in bash; openpyxl, python-docx, ezdxf or pandas in python), first the ones that set the requirements:
+{files}
+Then replace every value that was assumed."""
+NOT_OPENED = """Nobody has opened these supplied files yet:
+{files}
+Open each one that could bear on the task, and correct the deliverables where it changes them. If none does, answer \
+again."""
+PLACEHOLDER = re.compile(r"placeholder|dummy|made.?up|invented|\btbd\b|to be determined", re.I)
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
 PLAN_SHARE = float(os.environ.get("PLAN_SHARE", "0.1"))
@@ -328,6 +362,29 @@ def cut_arguments(text):
   return json.dumps(out)
 
 
+def file_list(paths):
+  """Lists files by folder, one line each."""
+  folders = {}
+  for p in paths:
+    folders.setdefault(os.path.dirname(p), []).append(os.path.basename(p))
+  return clip("\n".join(f"- {folder}/: {', '.join(names)}" for folder, names in folders.items()), FILE_LIST_CHARS)
+
+
+async def find_documents(session):
+  """Returns the documents supplied with the task: in its folder or one it names."""
+  roots = {session.workdir} | set(re.findall(r"(?<![\w.])(/[\w.@+-]+(?:/[\w.@+-]+)+)/?", session.instruction))
+  roots = sorted(shlex.quote(r) for r in roots if r.strip("/"))
+  if not roots:
+    return []
+  command = f"find {' '.join(roots)} -mindepth 1 -name '.*' -prune -o -type f -size +0c -print 2>/dev/null | head -n 5000"
+  try:
+    lines = (await session.exec(command, timeout_sec=60))["output"].splitlines()
+  except taskbridge.TaskError as exc:
+    await session.log(f"could not list the task's files: {exc}")
+    return []
+  return sorted({p for p in lines if p.startswith("/") and DOCUMENT.search(p) and not TEMPLATE.search(os.path.basename(p))})
+
+
 def is_binary(data):
   return b"\0" in data or data.startswith(b"%PDF-")
 
@@ -402,6 +459,9 @@ class Run:
     self.mcp_prompt = ""
     self.ledger = []
     self.deliverables = []  # paths from the plan's manifest
+    self.documents = []  # paths of the files supplied with the task
+    self.opened = set()  # those read by a tool call
+    self.reminded = False  # whether unread documents were pointed out
     self.tokens = {"input": 0, "output": 0, "cached": 0, "calls": 0}
     self.started = time.monotonic()
     self.stages = []  # (stage, seconds)
@@ -508,6 +568,9 @@ class Run:
       if name in ("bash", "python"):
         command = args["command"] if name == "bash" else f"python3 -c {shlex.quote(args['code'])}"
         result = await session.exec(command)
+        source = args["command" if name == "bash" else "code"]
+        if result["exit_code"] == 0 and READS.search(LISTING.sub("", source)) and not WRITES.search(source):
+          self.note_opened(source + (result["output"] if MANY_FILES.search(source) else ""))
         return clip(f"exit code {result['exit_code']}\n{result['output']}")
       if name == "read_file":
         data = await session.read_file(args["path"])
@@ -516,12 +579,18 @@ class Run:
               f"error: {args['path']} is a binary file ({len(data)} bytes), not text. Use python"
               " instead, e.g. with openpyxl, python-docx or pypdf, or pdftotext in bash, and print only what you need."
           )
+        self.note_opened(args["path"])
         return clip(data.decode("utf-8", "replace"))
       if name == "write_file" and role == "worker":
         n = await session.write_file(args["path"], args["content"])
         return f"wrote {n} bytes to {args['path']}"
       if name == "record_evidence" and role == "worker":
         entry = {k: str(args.get(k, ""))[:500] for k in ("item", "value", "source", "method", "deliverable")}
+        if not entry["source"].strip() or PLACEHOLDER.search(" ".join(entry.values())):
+          return (
+              "error: not recorded, because it has no real source. Find the value in the task's files, or derive it"
+              " from values that are there, correct the deliverable, and record it with that source."
+          )
         self.ledger.append(entry)
         return f"recorded evidence #{len(self.ledger)}"
       if name == "mcp_find" and self.mcp:
@@ -539,6 +608,26 @@ class Run:
       return f"error: there is no tool named {name} for this role"
     except (taskbridge.TaskError, KeyError, ValueError, RuntimeError) as exc:
       return f"error: {type(exc).__name__}: {exc}"
+
+  def note_opened(self, text):
+    """Marks the supplied documents whose file name appears in `text` as read."""
+    for d in self.documents:
+      name = os.path.basename(d)
+      stem = os.path.splitext(name)[0]  # a text copy keeps the stem
+      if name in text or (len(stem) >= 8 and stem in text):
+        self.opened.add(d)
+
+  def source_note(self, remind=True):
+    """Returns what to tell a model that answers without reading, or ""."""
+    if not self.documents:
+      return ""
+    if not self.opened:
+      return NONE_OPENED.format(files=file_list(self.documents))
+    unread = [d for d in self.documents if d not in self.opened]
+    if not remind or self.reminded or not unread:
+      return ""
+    self.reminded = True
+    return NOT_OPENED.format(files=file_list(unread))
 
   async def record_usage(self, usage):
     details = getattr(usage, "prompt_tokens_details", None)
@@ -660,8 +749,8 @@ class Run:
       role: planner, worker, fixer or verifier.
       until: Seconds that must be left for later steps.
       final: Whether the answer is the task's final message.
-      missing: Optional async function returning the required files that are
-        missing or not filled in; while there are any, an answer sends the model back to work.
+      missing: Optional async function returning what is still to do, or "";
+        while there is something, an answer sends the model back to work with it.
 
     Returns:
       The model's answer.
@@ -722,13 +811,13 @@ class Run:
           messages.append(turn)
         if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
           can_go_on = missing and not wrap_up and idle < IDLE_SEND_BACKS and sent_back < MAX_SEND_BACKS
-          files = await missing() if can_go_on else []
-          if not files:
+          note = await missing() if can_go_on else ""
+          if not note:
             return text
           idle, sent_back, nudges, head = idle + 1, sent_back + 1, 0, ""
           self.report["sent_back"] += 1
-          await session.log(f"{role} stopped with {len(files)} files unfinished; sent back to work")
-          messages.append({"role": "user", "content": SEND_BACK.format(files="\n".join(f"- {f}" for f in files))})
+          await session.log(f"{role} stopped too early; sent back to work: {note[:300]}")
+          messages.append({"role": "user", "content": note})
           continue
         nudges, head = nudges + 1, text
         messages.append({
@@ -1072,6 +1161,7 @@ async def solve(session):
         "seconds": round(time.monotonic() - run.started, 1),
         "stages": run.stages,
         "deliverables": run.deliverables,
+        "documents": {"supplied": len(run.documents), "opened": len(run.opened & set(run.documents))},
         "ledger_entries": len(run.ledger),
         "mcp_tools": len(run.mcp),
         "rate_limited_sec": round(run.rate_limited),
@@ -1101,9 +1191,15 @@ async def carry_out(session, run):
 
   await run.connect_mcp()
   task = session.instruction
+  if VERIFY:
+    run.documents = await find_documents(session)
+  sources = SOURCES.format(files=file_list(run.documents)) if run.documents else ""
+
+  async def unread():
+    return run.source_note(remind=False)
 
   planner = PLANNER + (PLAN_LIMIT.format(chars=PLAN_CHARS) if PLAN_CHARS else "")
-  plan = await stage("plan", run.agent(run.conversation(planner, task), "planner", until(1 - PLAN_SHARE)))
+  plan = await stage("plan", run.agent(run.conversation(planner, task + sources), "planner", until(1 - PLAN_SHARE), missing=unread))
   deliverables, constraints = parse_manifest(plan, task)
   run.deliverables = [d["path"] for d in deliverables]
   if PLAN_CHARS:
@@ -1114,15 +1210,20 @@ async def carry_out(session, run):
   def check():
     return deterministic_check(session, deliverables, time.monotonic() - run.started)
 
+  run.documents = [d for d in run.documents if d not in run.deliverables]
+
   async def missing():
-    return [
-        f"{i['deliverable']}: {i['problem']}"
+    files = [
+        f"- {i['deliverable']}: {i['problem']}"
         for i in await check()
         if i["root_cause"] in ("missing_deliverable", "incomplete")
     ]
+    if files and (run.opened or not run.documents):
+      return SEND_BACK.format(files="\n".join(files))
+    return run.source_note()
 
   unfinished = missing if VERIFY else None
-  work = run.conversation(WORKER, f"{task}\n\n## Plan\n{plan}")
+  work = run.conversation(WORKER, f"{task}{sources}\n\n## Plan\n{plan}")
   if VERIFY and MAX_CALLS:
     run.reserve = (VERIFY_MAX_CALLS or 6) + (FIX_MAX_CALLS or 8)
   summary = await stage("work", run.agent(work, "worker", until(CHECK_SHARE), final=True, missing=unfinished))

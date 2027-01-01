@@ -463,9 +463,9 @@ def test_worker_that_stops_before_its_files_exist_is_sent_back(monkeypatch, tmp_
 
 def test_worker_with_finished_files_is_not_sent_back(monkeypatch, tmp_path):
   session = DiskSession(tmp_path)
-  (tmp_path / "memo.md").write_text("done")
-  final, seen, report = script(monkeypatch, session, [reply("Done.")])
-  assert final == "Done." and len(seen) == 1 and report["sent_back"] == 0
+  write = reply(tool=("c1", "write_file", {"path": session.target, "content": "12.5 kip"}))
+  final, seen, report = script(monkeypatch, session, [write, reply("Done.")])
+  assert final == "Done." and len(seen) == 2 and report["sent_back"] == 0
 
 
 def test_worker_that_never_starts_is_not_sent_back_forever(monkeypatch, tmp_path):
@@ -645,3 +645,135 @@ def test_worker_that_leaves_a_blank_template_is_sent_back(monkeypatch, tmp_path)
   ])
   assert final == "Wrote the memo." and report["sent_back"] == 1 and report["fix_rounds"] == 0
   assert session.target in seen[2][-1]["content"] and "memo_template.md" in seen[2][-1]["content"]
+
+
+# ---------------------------------------------------------------- source documents
+
+
+def project(tmp_path):
+  """A task folder with documents, a template, an app's hidden files and an empty output folder."""
+  for name in ("project/10_loads/criteria_rev2.pdf", "project/10_loads/wind.csv", "library/code.txt", "templates/memo_template.md", ".app/state.json"):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"text of {name}")
+  (tmp_path / "output").mkdir(exist_ok=True)
+  session = DiskSession(tmp_path)
+  session.target = str(tmp_path / "output" / "memo.md")
+  return session
+
+
+def write_memo(session, n="w"):
+  return reply(tool=(n, "write_file", {"path": session.target, "content": "12.5 kip"}))
+
+
+def run_bash(command, n="b"):
+  return reply(tool=(n, "bash", {"command": command}))
+
+
+READ_ALL = "cat project/10_loads/criteria_rev2.pdf project/10_loads/wind.csv library/code.txt"
+
+
+def in_folder(session):
+  """Makes the session's commands run in its folder, as in a task container."""
+  execute = session.exec
+
+  async def exec_(command, timeout_sec=120):
+    return await execute(f"cd {session.folder} && {{ {command}\n}}", timeout_sec)
+
+  session.exec = exec_
+  return session
+
+
+def test_worker_is_told_which_files_the_task_supplies(monkeypatch, tmp_path):
+  session = in_folder(project(tmp_path))
+  _, seen, report = script(monkeypatch, session, [run_bash(READ_ALL), write_memo(session), reply("Done.")])
+  prompt = seen[0][1]["content"]
+  for name in ("criteria_rev2.pdf", "wind.csv", "code.txt"):
+    assert name in prompt
+  assert "state.json" not in prompt and "memo_template.md" not in prompt
+  assert report["documents"] == {"supplied": 3, "opened": 3}
+
+
+def test_worker_that_opens_no_document_is_sent_back(monkeypatch, tmp_path):
+  session = in_folder(project(tmp_path))
+  final, seen, report = script(monkeypatch, session, [
+      run_bash("ls -R project library", "a"),  # a listing is not reading
+      write_memo(session),
+      reply("All values are in place."),
+      run_bash(READ_ALL, "c"),
+      reply("Done from the criteria."),
+  ])
+  assert final == "Done from the criteria."
+  note = seen[3][-1]
+  assert note["role"] == "user" and "criteria_rev2.pdf" in note["content"]
+  assert report["documents"] == {"supplied": 3, "opened": 3}
+
+
+def test_unread_documents_are_pointed_out_once(monkeypatch, tmp_path):
+  session = in_folder(project(tmp_path))
+  final, seen, report = script(monkeypatch, session, [
+      run_bash("cat project/10_loads/criteria_rev2.pdf", "a"), write_memo(session), reply("Done."), reply("The rest does not matter."),
+  ])
+  assert final == "The rest does not matter." and len(seen) == 4
+  note = seen[3][-1]["content"]
+  assert "wind.csv" in note and "code.txt" in note and "criteria_rev2.pdf" not in note
+  assert report["documents"] == {"supplied": 3, "opened": 1}
+
+
+@pytest.mark.parametrize("call,opened", [
+    (("bash", {"command": "for f in project/*/*; do echo \"$f\"; head -c 20 \"$f\"; done"}), 2),
+    (("python", {"code": "import glob\nfor f in glob.glob('project/**/*.csv', recursive=True): print(f, open(f).read())"}), 1),
+    (("bash", {"command": "find . -name '*.csv'"}), 0),
+    (("bash", {"command": "find . -type f | head -n 50"}), 0),
+    # citing a document in a file that is being written is not reading it
+    (("python", {"code": "f = open('output/reg.txt', 'w')\nf.write('project/10_loads/criteria_rev2.pdf, clause 3.2')"}), 0),
+    (("python", {"code": "import json\nopen('output/r.json', 'w'); rows = [['criteria_rev2.pdf', '3.2']]\njson.dump(rows, open('output/r.json', 'w'))"}), 0),
+    (("bash", {"command": "cat > output/basis.md <<'EOF'\nSource: criteria_rev2.pdf\nEOF"}), 0),
+    # text converted to another file, then read
+    (("bash", {"command": "cp project/10_loads/criteria_rev2.pdf output/criteria_rev2.txt; cat output/criteria_rev2.txt"}), 1),
+    (("bash", {"command": "find project -name '*.csv' | xargs grep -H wind"}), 1),
+    (("bash", {"command": "cat project/10_loads/criteria_rev2.pdf; exit 1"}), 0),
+])
+def test_opened_documents_are_counted_from_commands(tmp_path, call, opened):
+  session = in_folder(project(tmp_path))
+  run = serve.Run(session)
+
+  async def go():
+    run.documents = await serve.find_documents(session)
+    await run.run_tool({"name": call[0], "arguments": json.dumps(call[1])}, "worker")
+
+  asyncio.run(go())
+  assert len(run.opened) == opened
+
+
+def test_documents_are_found_when_the_task_folder_is_under_a_hidden_one(tmp_path):
+  session = project(tmp_path / ".cache")
+  found = asyncio.run(serve.find_documents(session))
+  assert [os.path.basename(d) for d in found] == ["code.txt", "criteria_rev2.pdf", "wind.csv"]
+
+
+def test_planner_that_opens_no_document_is_sent_back(monkeypatch, tmp_path):
+  session = in_folder(project(tmp_path))
+  plan = reply('```json\n' + json.dumps({"deliverables": [{"path": session.target, "format": "md"}]}) + '\n```')
+  steps = {"planner": [plan, run_bash(READ_ALL), plan], "worker": [write_memo(session), reply("Done.")]}
+  model, _ = use_model(monkeypatch, lambda m: steps[role_of(m)].pop(0) if role_of(m) in steps else reply('{"verdict": "PASS", "issues": []}'))
+  assert asyncio.run(serve.solve(session)) == "Done."
+  assert "criteria_rev2.pdf" in model.seen[1][-1]["content"] and steps == {"planner": [], "worker": []}
+
+
+def test_baseline_gets_no_file_list_and_no_source_check(monkeypatch, tmp_path):
+  monkeypatch.setattr(serve, "VERIFY", False)
+  final, seen, report = script(monkeypatch, in_folder(project(tmp_path)), [reply("Done.")])
+  assert final == "Done." and len(seen) == 1 and "criteria_rev2.pdf" not in seen[0][1]["content"]
+
+
+def test_placeholder_evidence_is_refused():
+  run = serve.Run(FakeSession())
+
+  def record(**entry):
+    return asyncio.run(run.run_tool({"name": "record_evidence", "arguments": json.dumps({"item": "capacity", "value": "10 plf", "deliverable": "a.xlsx", **entry})}, "worker"))
+
+  assert record(source="computed from placeholder values", method="assigned placeholder").startswith("error")
+  assert record(source="", method="ASCE 7").startswith("error")
+  assert run.ledger == []
+  assert record(source="criteria_rev2.pdf p. 3", method="assumed uniform, clause 4.2").startswith("recorded")

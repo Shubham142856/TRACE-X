@@ -16,6 +16,7 @@ task ──> Planner (read-only) ──> plan + JSON deliverable manifest + hard
               │
               v
          Worker (bash, python, read/write, task MCP tools, record_evidence)
+              │   gets a list of the supplied files; sent back if it stops without opening them
               │   writes a full first draft early, logs every key number in the evidence ledger
               v
      ┌──> Deterministic checker (no model calls): every deliverable exists, is non-empty,
@@ -75,6 +76,7 @@ comparison model) and `HF_TOKEN` (Hugging Face read token, after accepting the
 dev/run_dev.sh check                          # kit check: build, model, smoke, MCP
 TASKS=wind-diaphragm-shear dev/run_dev.sh run      # one task on gpt-oss-120b, writes artifacts/
 TASKS=wind-diaphragm-shear dev/run_dev.sh lean     # same task within Groq's free tier, not exported
+TASKS=wind-diaphragm-shear dev/run_dev.sh glm      # same task on GLM 5.2 through OpenRouter (comparison)
 TASKS=wind-diaphragm-shear dev/run_dev.sh gemini   # same task on Gemini 4 Hydrogen (comparison)
 TASKS=... dev/run_dev.sh baseline                  # same tasks with TRACE-X layers off
 dev/run_dev.sh artifacts                      # kit artifacts

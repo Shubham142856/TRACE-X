@@ -1,10 +1,12 @@
 # LiteLLM proxy for dev runs with an OpenRouter key: same model names as aistudio_proxy.yaml.
 #   gpt-oss-120b       -> OpenRouter (OPENROUTER_API_KEY), full-precision hosts first
+#   glm-5.2            -> OpenRouter, a stronger model the competition also accepts
 #   gemini-4-hydrogen  -> Google AI Studio (GEMINI_API_KEY)
 # data_collection: deny keeps the gated dev-set files away from hosts that store or train on prompts.
 model_list:
   - {model_name: gpt-oss-120b, litellm_params: &oss {model: openrouter/openai/gpt-oss-120b, api_key: os.environ/OPENROUTER_API_KEY, num_retries: 0, allowed_openai_params: [reasoning_effort], extra_body: {provider: {order: [DeepInfra, Crusoe], data_collection: deny}}}}
   - {model_name: gpt-oss-120b-judge, litellm_params: *oss}
+  - {model_name: glm-5.2, litellm_params: {model: openrouter/z-ai/glm-5.2, api_key: os.environ/OPENROUTER_API_KEY, num_retries: 0, allowed_openai_params: [reasoning_effort], extra_body: {provider: {order: [DeepInfra, CoreWeave, DigitalOcean], data_collection: deny}}}}
   - {model_name: gemini-4-hydrogen, litellm_params: {model: gemini/gemini-4-hydrogen, api_key: os.environ/GEMINI_API_KEY, num_retries: 0}, model_info: {supports_xhigh_reasoning_effort: true}}
   - {model_name: gemini-4-hydrogen-judge, litellm_params: {model: gemini/gemini-4-hydrogen, api_key: os.environ/GEMINI_API_KEY, num_retries: 0}}
 litellm_settings:

@@ -11,6 +11,7 @@
 #   dev/run_dev.sh check                       # build + model + smoke + MCP check (kit check)
 #   TASKS=a,b dev/run_dev.sh run               # run dev tasks on gpt-oss-120b and export artifacts/
 #   TASKS=a dev/run_dev.sh lean                # same harness with dev/lean_settings.txt, for Groq's free tier (not exported)
+#   TASKS=a dev/run_dev.sh glm                 # same harness on GLM 5.2 through OpenRouter (comparison, not exported)
 #   TASKS=a dev/run_dev.sh gemini              # same harness on Gemini 4 Hydrogen (comparison, not exported)
 #   TASKS=a,b dev/run_dev.sh baseline          # gpt-oss-120b with TRACE-X's check/verify/fix off (ablation)
 #   dev/run_dev.sh artifacts                   # validate artifacts/ (kit artifacts)
@@ -69,12 +70,14 @@ TASK_ARGS=()
 case "$MODE" in
   check) uv run python -m kit check "$ROOT" --env-file "$ENV_FILE" ;;
   run) uv run python eval/run.py "$ROOT" --env-file "$ENV_FILE" --trials 1 "${TASK_ARGS[@]}" ;;
-  baseline|gemini|lean)
+  baseline|gemini|glm|lean)
     VAR="$WORK/trace-x-$MODE"
-    rm -rf -- "$WORK/trace-x-baseline" "$WORK/trace-x-gemini" "$WORK/trace-x-lean"
+    rm -rf -- "$WORK/trace-x-baseline" "$WORK/trace-x-gemini" "$WORK/trace-x-lean" "$WORK/trace-x-glm"
     git clone -q "$ROOT" "$VAR"
     if [ "$MODE" = baseline ]; then
       sed -i 's/^name: trace-x$/name: trace-x-baseline/; s/^env:$/env:\n  TRACEX_VERIFY: "0"/' "$VAR/submission.yaml"
+    elif [ "$MODE" = glm ]; then
+      sed -i 's#^name: trace-x$#name: trace-x-glm#; s#^model_api: .*#model_api: google-cloud/glm-5.2#' "$VAR/submission.yaml"
     else
       apply_settings "$VAR/submission.yaml" $(grep -v '^#' "$ROOT/dev/lean_settings.txt")
       sed -i "s/^name: trace-x$/name: trace-x-$MODE/" "$VAR/submission.yaml"
