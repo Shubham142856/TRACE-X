@@ -16,9 +16,11 @@
 #   TASKS=a,b dev/run_dev.sh run               # run dev tasks on gpt-oss-120b and export artifacts/
 #   TASKS=a dev/run_dev.sh lean                # same harness with dev/lean_settings.txt, for Groq's free tier (not exported)
 #   TASKS=a dev/run_dev.sh glm                 # same harness on GLM 5.2 through OpenRouter (comparison, not exported)
-#   TASKS=a dev/run_dev.sh glm-free            # same harness on OpenRouter's free GLM 5.3 (harness test only, not exported)
+#   TASKS=a dev/run_dev.sh glm-free            # same harness on OpenRouter's free GLM 5.3 (copy a good run into artifacts/
+#                                              with `kit artifacts . --from <run>`, and name GLM 5.3 in the Writeup)
 #   TASKS=a dev/run_dev.sh gemini              # same harness on Gemini 4 Hydrogen (comparison, not exported)
 #   TASKS=a,b dev/run_dev.sh baseline          # gpt-oss-120b with TRACE-X's check/verify/fix off (ablation)
+#   SETTINGS="MAX_CALLS=36" TASKS=a dev/run_dev.sh lean   # change settings for one run (every mode but check and run)
 #   dev/run_dev.sh artifacts                   # validate artifacts/ (kit artifacts)
 set -euo pipefail
 MODE=${1:-check}
@@ -105,6 +107,7 @@ case "$MODE" in
           MIN_CALL_INTERVAL_SEC=13 RESULT_CHARS=20000 PLAN_CHARS=0 REVIEW_CHARS=60000
       fi
     fi
+    apply_settings "$VAR/submission.yaml" ${SETTINGS:-}
     git -C "$VAR" -c user.name=trace-x -c user.email=trace-x@localhost commit -qam "$MODE variant"
     mkdir -p "$ROOT/runs"
     uv run python eval/run.py "$VAR" --env-file "$ENV_FILE" --trials 1 --no-export --out "$ROOT/runs/$MODE-$(date +%Y%m%d-%H%M)" "${TASK_ARGS[@]}" ;;

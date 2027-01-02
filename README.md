@@ -82,7 +82,7 @@ dev/run_dev.sh check                          # kit check: build, model, smoke, 
 TASKS=wind-diaphragm-shear dev/run_dev.sh run      # one task on gpt-oss-120b, writes artifacts/
 TASKS=wind-diaphragm-shear dev/run_dev.sh lean     # same task within Groq's free tier, not exported
 TASKS=wind-diaphragm-shear dev/run_dev.sh glm      # same task on GLM 5.2 through OpenRouter (comparison)
-TASKS=wind-diaphragm-shear dev/run_dev.sh glm-free # harness test on the free GLM 5.3 (50 requests a day)
+TASKS=wind-diaphragm-shear dev/run_dev.sh glm-free # same task on the free GLM 5.3 (50 requests a day)
 TASKS=wind-diaphragm-shear GEMINI_BILLED=1 dev/run_dev.sh gemini   # same task on Gemini 4 Hydrogen (comparison)
 TASKS=... dev/run_dev.sh baseline                  # same tasks with TRACE-X layers off
 dev/run_dev.sh artifacts                      # kit artifacts
